@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { type FileHandle, lstat, mkdir, open, readFile, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -25,6 +25,7 @@ type LockReadResult =
 
 const MIN_RETRY_DELAY_MS = 10;
 const RETRY_JITTER_MS = 25;
+const RECLAIM_HASH_LENGTH = 16;
 
 function getErrorCode(error: unknown): string | undefined {
   if (typeof error === "object" && error !== null && "code" in error) {
@@ -148,24 +149,13 @@ async function readLockSnapshot(filePath: string): Promise<LockReadResult> {
   }
 }
 
-async function tryClearDeadReclaimGuard(reclaimPath: string): Promise<void> {
-  const initial = await readLockSnapshot(reclaimPath);
-  if (initial.status !== "present" || !isDeadOtherOwner(initial.snapshot.owner)) {
-    return;
-  }
-
-  const confirmed = await readLockSnapshot(reclaimPath);
-  if (
-    confirmed.status !== "present" ||
-    !sameFileIdentity(confirmed.snapshot.identity, initial.snapshot.identity) ||
-    confirmed.snapshot.owner.pid !== initial.snapshot.owner.pid ||
-    confirmed.snapshot.owner.token !== initial.snapshot.owner.token ||
-    !isDeadOtherOwner(confirmed.snapshot.owner)
-  ) {
-    return;
-  }
-
-  await unlinkIfSameFile(reclaimPath, confirmed.snapshot.identity).catch(() => {});
+function createReclaimGuardPath(lockPath: string, snapshot: LockSnapshot): string {
+  const identityKey = `${snapshot.identity.dev}:${snapshot.identity.ino}:${snapshot.owner.pid}:${snapshot.owner.token}`;
+  const hash = createHash("sha256")
+    .update(identityKey)
+    .digest("hex")
+    .slice(0, RECLAIM_HASH_LENGTH);
+  return `${lockPath}.reclaim.${hash}`;
 }
 
 async function tryClearDeadOwnerLock(lockPath: string): Promise<boolean> {
@@ -177,7 +167,7 @@ async function tryClearDeadOwnerLock(lockPath: string): Promise<boolean> {
     return false;
   }
 
-  const reclaimPath = `${lockPath}.reclaim`;
+  const reclaimPath = createReclaimGuardPath(lockPath, initial.snapshot);
   const reclaimToken = randomUUID();
   const reclaimPayload = JSON.stringify({ pid: process.pid, token: reclaimToken });
 
@@ -186,7 +176,6 @@ async function tryClearDeadOwnerLock(lockPath: string): Promise<boolean> {
     reclaimIdentity = await createExclusiveMetadataFile(reclaimPath, reclaimPayload);
   } catch (error) {
     if (getErrorCode(error) === "EEXIST") {
-      await tryClearDeadReclaimGuard(reclaimPath);
       return false;
     }
     throw error;
@@ -281,12 +270,12 @@ export async function withFileLock<T>(
         throw error;
       }
 
-      if (deadline - performance.now() <= 0) {
+      if (performance.now() >= deadline) {
         throw createTimeoutError(effectiveTimeoutMs, lockPath, error);
       }
 
       if (await tryClearDeadOwnerLock(lockPath)) {
-        if (deadline - performance.now() <= 0) {
+        if (performance.now() >= deadline) {
           throw createTimeoutError(effectiveTimeoutMs, lockPath, error);
         }
         continue;
@@ -302,6 +291,10 @@ export async function withFileLock<T>(
         MIN_RETRY_DELAY_MS + Math.floor(Math.random() * RETRY_JITTER_MS),
       );
       await sleep(delayMs);
+
+      if (performance.now() >= deadline) {
+        throw createTimeoutError(effectiveTimeoutMs, lockPath, error);
+      }
     }
   }
 

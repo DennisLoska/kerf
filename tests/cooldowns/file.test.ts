@@ -1,8 +1,20 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  access,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { performance } from "node:perf_hooks";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { fileCooldownStore } from "../../src/cooldowns/file.js";
 import { withFileLock } from "../../src/cooldowns/lock.js";
@@ -345,5 +357,92 @@ describe("fileCooldownStore", () => {
 
     await expect(store.get("recovered")).resolves.toEqual(entry);
     await expect(readdir(directory)).resolves.toEqual(["cooldowns.json"]);
+  });
+
+  it("does not unlink a pre-existing per-dead-lock reclaim guard and times out safely", async () => {
+    const deadPid = await new Promise<number>((resolve, reject) => {
+      const child = execFile(process.execPath, ["-e", ""], (error) => {
+        if (error) {
+          reject(error);
+        } else if (typeof child.pid === "number") {
+          resolve(child.pid);
+        } else {
+          reject(new Error("expected child pid"));
+        }
+      });
+    });
+
+    const lockPath = `${storePath}.lock`;
+    const deadOwnerToken = "dead-owner-token";
+    const deadLockPayload = JSON.stringify({ pid: deadPid, token: deadOwnerToken });
+    await writeFile(lockPath, deadLockPayload, { mode: 0o600 });
+
+    const lockStats = await lstat(lockPath, { bigint: true });
+    const guardHash = createHash("sha256")
+      .update(`${lockStats.dev}:${lockStats.ino}:${deadPid}:${deadOwnerToken}`)
+      .digest("hex")
+      .slice(0, 16);
+    const guardPath = `${lockPath}.reclaim.${guardHash}`;
+    const foreignGuardPayload = JSON.stringify({ pid: deadPid, token: "foreign-reclaimer" });
+    await writeFile(guardPath, foreignGuardPayload, { mode: 0o600 });
+
+    const startedAt = performance.now();
+    await expect(withFileLock(storePath, 80, async () => "unexpected")).rejects.toThrow(
+      /Timed out waiting for file lock after 80ms/,
+    );
+    expect(performance.now() - startedAt).toBeLessThan(2_000);
+
+    await expect(readFile(guardPath, "utf8")).resolves.toBe(foreignGuardPayload);
+    await expect(readFile(lockPath, "utf8")).resolves.toBe(deadLockPayload);
+    expect((await readdir(directory)).sort()).toEqual([
+      "cooldowns.json.lock",
+      `cooldowns.json.lock.reclaim.${guardHash}`,
+    ]);
+  });
+
+  it("enforces the monotonic deadline before retrying after sleep and handles timeoutMs: 0", async () => {
+    const resourcePath = join(directory, "deadline-lock.json");
+    const lockPath = `${resourcePath}.lock`;
+
+    await expect(withFileLock(resourcePath, 0, async () => "immediate")).resolves.toBe("immediate");
+
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, token: "live-owner" }), {
+      mode: 0o600,
+    });
+
+    const immediateOp = vi.fn(async () => "unexpected");
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      await expect(withFileLock(resourcePath, 0, immediateOp)).rejects.toThrow(
+        /Timed out waiting for file lock after 0ms/,
+      );
+      expect(immediateOp).not.toHaveBeenCalled();
+      expect(setTimeoutSpy).not.toHaveBeenCalled();
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+
+    let now = 1_000;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const sleepSpy = vi.spyOn(globalThis, "setTimeout").mockImplementationOnce(((
+      callback: () => void,
+    ) => {
+      now = 1_050;
+      void rm(lockPath, { force: true }).then(() => {
+        callback();
+      });
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout);
+    const contendedOp = vi.fn(async () => "late-acquire");
+
+    try {
+      await expect(withFileLock(resourcePath, 25, contendedOp)).rejects.toThrow(
+        /Timed out waiting for file lock after 25ms/,
+      );
+      expect(contendedOp).not.toHaveBeenCalled();
+    } finally {
+      sleepSpy.mockRestore();
+      nowSpy.mockRestore();
+    }
   });
 });
