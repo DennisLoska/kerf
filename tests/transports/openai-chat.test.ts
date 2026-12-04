@@ -1050,3 +1050,266 @@ describe("OpenAIChatTransport retry policy", () => {
     expect((policyError as KerfError).code).toBe("policy");
   });
 });
+
+describe("OpenAIChatTransport edge cases and abort paths", () => {
+  it("normalizes Headers instances, tuple headers, models metadata, system/assistant/tool parts, and text responseFormat", async () => {
+    const recording = createRecordingFetch([
+      {
+        json: {
+          id: "chatcmpl-edge",
+          object: "chat.completion",
+          created: 1,
+          model: "gpt-4.1",
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: "done",
+                reasoning: "internal steps",
+              },
+              finish_reason: "length",
+            },
+          ],
+        },
+      },
+      {
+        json: {
+          id: "chatcmpl-filter",
+          object: "chat.completion",
+          created: 1,
+          model: "gpt-4.1",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "" },
+              finish_reason: "content_filter",
+            },
+          ],
+        },
+      },
+      {
+        json: {
+          id: "chatcmpl-unknown",
+          object: "chat.completion",
+          created: 1,
+          model: "gpt-4.1",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "mystery" },
+              finish_reason: "unexpected_reason",
+            },
+          ],
+        },
+      },
+    ]);
+
+    const transportWithHeaders = new OpenAIChatTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      headers: new Headers({ "x-custom-h": "from-headers", authorization: "Bearer blocked" }),
+      models: [{ id: "gpt-4.1", name: "GPT 4.1", capabilities: { temperature: true } }],
+      fetch: recording.fetch,
+    });
+
+    const first = await transportWithHeaders.complete(
+      requestFor({
+        messages: [
+          { role: "system", content: [{ type: "text", text: "System part" }] },
+          { role: "user", content: "Hi" },
+          { role: "assistant", content: "Ack" },
+          { role: "assistant", content: [{ type: "text", text: "Part ack" }] },
+          { role: "tool", toolCallId: "tc-1", content: [{ type: "text", text: "tool out" }] },
+        ],
+        responseFormat: { type: "text" },
+        reasoning: "preserve",
+      }),
+    );
+
+    expect(first.finishReason).toBe("length");
+    expect(first.reasoning).toBe("internal steps");
+    expect(first.text).toBe("done");
+    expect(requestAt(recording.requests, 0).headers["x-custom-h"]).toBe("from-headers");
+    expect(requestAt(recording.requests, 0).headers.authorization).toBe(`Bearer ${API_KEY}`);
+
+    const transportWithTuples = new OpenAIChatTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      headers: [
+        ["x-tuple-hdr", "tuple-val"],
+        ["x-api-key", "blocked"],
+      ],
+      fetch: recording.fetch,
+    });
+
+    const second = await transportWithTuples.complete(
+      requestFor({ messages: [{ role: "system", content: "sys" }, { role: "user", content: "hi" }] }),
+    );
+    expect(second.finishReason).toBe("content_filter");
+    expect(requestAt(recording.requests, 1).headers["x-tuple-hdr"]).toBe("tuple-val");
+
+    const third = await transportWithTuples.complete(
+      requestFor({ messages: [{ role: "user", content: "hi" }] }),
+    );
+    expect(third.finishReason).toBe("unknown");
+    recording.assertExhausted();
+  });
+
+  it("rejects non-text parts in system messages and empty choices in completion responses", async () => {
+    const { transport } = setup([
+      {
+        json: {
+          id: "chatcmpl-empty",
+          object: "chat.completion",
+          created: 1,
+          model: "gpt-4.1",
+          choices: [],
+        },
+      },
+    ]);
+
+    const invalidPartErr = await transport
+      .complete(
+        requestFor({
+          messages: [
+            {
+              role: "system",
+              content: [{ type: "image", source: { type: "url", url: "https://example.test/a.png" } }],
+            },
+          ],
+        }),
+      )
+      .catch((caught: unknown) => caught);
+    expect(invalidPartErr).toBeInstanceOf(KerfError);
+    expect((invalidPartErr as KerfError).code).toBe("invalid_request");
+
+    const emptyChoicesErr = await transport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+    expect(emptyChoicesErr).toBeInstanceOf(KerfError);
+    expect((emptyChoicesErr as KerfError).code).toBe("invalid_output");
+  });
+
+  it("handles pre-aborted signals across complete, stream, and listModels, and aborts stream on early break", async () => {
+    const aborted = new AbortController();
+    aborted.abort();
+    const { transport, recording } = setup([]);
+
+    const completeErr = await transport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }, { signal: aborted.signal }))
+      .catch((caught: unknown) => caught);
+    expect((completeErr as KerfError).code).toBe("aborted");
+
+    const streamErr = await collect(
+      transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] }, { signal: aborted.signal })),
+    ).catch((caught: unknown) => caught);
+    expect((streamErr as KerfError).code).toBe("aborted");
+
+    const listErr = await transport
+      .listModels({ signal: aborted.signal })
+      .catch((caught: unknown) => caught);
+    expect((listErr as KerfError).code).toBe("aborted");
+    expect(recording.requests).toHaveLength(0);
+
+    // Early break during streaming triggers sdkStream.controller.abort()
+    const streamSetup = setup([
+      sseResponse(
+        {
+          id: "c1",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "gpt-4.1",
+          choices: [{ index: 0, delta: { reasoning_content: "thinking..." }, finish_reason: null }],
+        },
+        {
+          id: "c2",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "gpt-4.1",
+          choices: [{ index: 0, delta: { content: "answer" }, finish_reason: null }],
+        },
+        {
+          id: "c3",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "gpt-4.1",
+          choices: [
+            {
+              index: 0,
+              delta: { tool_calls: [{ index: 0, id: "t1", function: { name: "fn", arguments: "{}" } }] },
+              finish_reason: "tool_calls",
+            },
+          ],
+        },
+      ),
+    ]);
+
+    const received: StreamEvent[] = [];
+    for await (const event of streamSetup.transport.stream(
+      requestFor({ messages: [{ role: "user", content: "hi" }] }),
+    )) {
+      received.push(event);
+      if (event.type === "text-delta") {
+        break;
+      }
+    }
+    expect(received.some((e) => e.type === "reasoning-activity" && e.active === false)).toBe(true);
+  });
+
+  it("retries stream without prompt_cache_key on unsupported_parameter and maps listModels errors", async () => {
+    const { transport, recording } = setup([
+      {
+        status: 400,
+        json: {
+          error: {
+            code: "unsupported_parameter",
+            param: "prompt_cache_key",
+            message: "unsupported",
+          },
+        },
+      },
+      sseResponse({
+        id: "c1",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "gpt-4.1",
+        choices: [{ index: 0, delta: { content: "retried ok" }, finish_reason: "stop" }],
+      }),
+      // listModels with empty id filtered out
+      {
+        json: {
+          object: "list",
+          data: [{ id: "" }, { id: "gpt-4.1", object: "model" }],
+        },
+      },
+      // listModels HTTP failure
+      {
+        status: 500,
+        json: { error: { message: "boom", type: "server_error" } },
+      },
+    ]);
+
+    const events = await collect(
+      transport.stream(
+        requestFor({
+          messages: [{ role: "user", content: "hi" }],
+          promptCacheKey: "cache-k",
+        }),
+      ),
+    );
+    expect(events.some((e) => e.type === "text-delta" && e.text === "retried ok")).toBe(true);
+    expect(recording.requests).toHaveLength(2);
+    expect((recording.requests[0]?.body as Record<string, unknown>).prompt_cache_key).toBe("cache-k");
+    expect((recording.requests[1]?.body as Record<string, unknown>).prompt_cache_key).toBeUndefined();
+
+    const models = await transport.listModels({ signal: new AbortController().signal });
+    expect(models.map((m) => m.id)).toEqual(["gpt-4.1"]);
+
+    const listErr = await transport
+      .listModels({ signal: new AbortController().signal })
+      .catch((caught: unknown) => caught);
+    expect((listErr as KerfError).code).toBe("provider_unavailable");
+    recording.assertExhausted();
+  });
+});

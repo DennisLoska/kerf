@@ -195,4 +195,32 @@ describe("parseSse cancellation", () => {
 
     expect(received).toEqual([{ data: "one" }]);
   });
+
+  it("returns immediately with zero events when given an already-aborted signal", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const body = streamOfText("data: ignored\n\n");
+
+    const received = await collect(body, controller.signal);
+    expect(received).toEqual([]);
+  });
+
+  it("propagates stream read errors when not aborted and suppresses read errors after abort", async () => {
+    const readBoom = new Error("stream read failure");
+    const failingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(readBoom);
+      },
+    });
+    await expect(collect(failingStream)).rejects.toThrow("stream read failure");
+
+    const abortController = new AbortController();
+    const abortingStream = new ReadableStream<Uint8Array>({
+      pull(streamController) {
+        abortController.abort();
+        streamController.error(new Error("aborted read"));
+      },
+    });
+    expect(await collect(abortingStream, abortController.signal)).toEqual([]);
+  });
 });

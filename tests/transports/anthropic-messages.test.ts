@@ -1225,3 +1225,258 @@ describe("AnthropicMessagesTransport catalog and health", () => {
     expect(pathOf(requestAt(recording.requests, 0))).toBe("/v1/models");
   });
 });
+
+describe("AnthropicMessagesTransport edge cases and abort paths", () => {
+  it("normalizes Headers/tuple headers, structured parts, coalesced tool results, refusal/unknown finish reasons, and tool_use blocks", async () => {
+    const recording = createRecordingFetch([
+      {
+        json: {
+          id: "msg-edge-1",
+          type: "message",
+          role: "assistant",
+          model: "claude-sonnet-5-5",
+          content: [
+            null,
+            { type: "tool_use", id: "toolu_abc", name: "lookup", input: { q: "kerf" } },
+          ],
+          stop_reason: "refusal",
+          usage: { input_tokens: 10, output_tokens: 4 },
+        },
+      },
+      {
+        json: {
+          id: "msg-edge-2",
+          type: "message",
+          role: "assistant",
+          model: "claude-sonnet-5-5",
+          content: [{ type: "text", text: "ok" }],
+          stop_reason: "future_reason",
+        },
+      },
+      {
+        json: {
+          id: "msg-edge-bad-tool",
+          type: "message",
+          role: "assistant",
+          model: "claude-sonnet-5-5",
+          content: [{ type: "tool_use", id: "", name: "lookup", input: {} }],
+          stop_reason: "tool_use",
+        },
+      },
+      {
+        json: { id: "msg-malformed", content: "not-an-array" },
+      },
+    ]);
+
+    const transportWithHeaders = new AnthropicMessagesTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      headers: new Headers({ "x-custom-ant": "from-headers", "x-api-key": "blocked" }),
+      fetch: recording.fetch,
+    });
+
+    const first = await transportWithHeaders.complete(
+      requestFor({
+        messages: [
+          { role: "system", content: [{ type: "text", text: "System instructions" }] },
+          { role: "user", content: "Run tools" },
+          { role: "assistant", content: "" },
+          { role: "assistant", content: [{ type: "text", text: "Calling" }] },
+          { role: "tool", toolCallId: "t1", content: [{ type: "text", text: "res1" }] },
+          { role: "tool", toolCallId: "t2", content: "res2", isError: true },
+        ],
+      }),
+    );
+
+    expect(first.finishReason).toBe("content_filter");
+    expect(first.toolCalls).toEqual([{ id: "toolu_abc", name: "lookup", arguments: '{"q":"kerf"}' }]);
+    expect(requestAt(recording.requests, 0).headers["x-custom-ant"]).toBe("from-headers");
+    expect(requestAt(recording.requests, 0).headers["x-api-key"]).toBe(API_KEY);
+    const body0 = bodyOf(requestAt(recording.requests, 0));
+    expect(body0.system).toBe("System instructions");
+
+    const transportWithTuples = new AnthropicMessagesTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      headers: [
+        ["x-tuple-ant", "tuple-ok"],
+        ["anthropic-version", "blocked"],
+      ],
+      fetch: recording.fetch,
+    });
+
+    const second = await transportWithTuples.complete(
+      requestFor({ messages: [{ role: "user", content: "hi" }] }),
+    );
+    expect(second.finishReason).toBe("unknown");
+    expect(requestAt(recording.requests, 1).headers["x-tuple-ant"]).toBe("tuple-ok");
+
+    const badToolErr = await transportWithTuples
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+    expect((badToolErr as KerfError).code).toBe("invalid_output");
+
+    const malformedErr = await transportWithTuples
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+    expect((malformedErr as KerfError).code).toBe("invalid_output");
+
+    // Non-text content parts in system/assistant messages throw invalid_request
+    const badSysErr = await transportWithTuples
+      .complete(
+        requestFor({
+          messages: [
+            {
+              role: "system",
+              content: [{ type: "image", source: { type: "url", url: "https://example.test/i.png" } }],
+            },
+          ],
+        }),
+      )
+      .catch((caught: unknown) => caught);
+    expect((badSysErr as KerfError).code).toBe("invalid_request");
+
+    const badAsstErr = await transportWithTuples
+      .complete(
+        requestFor({
+          messages: [
+            {
+              role: "assistant",
+              content: [{ type: "image", source: { type: "url", url: "https://example.test/i.png" } }],
+            },
+          ],
+        }),
+      )
+      .catch((caught: unknown) => caught);
+    expect((badAsstErr as KerfError).code).toBe("invalid_request");
+
+    recording.assertExhausted();
+  });
+
+  it("handles SSE error variants, ping, initial block text/thinking, fallback tool input, and malformed SSE", async () => {
+    const { transport } = setup([
+      sseErrorResponse("timeout_error"),
+      sseErrorResponse("authentication_error"),
+      sseErrorResponse("invalid_request_error"),
+      sseErrorResponse("mystery_error"),
+      sseResponse([
+        { event: "ping", data: { type: "ping" } },
+        {
+          event: "message_start",
+          data: { type: "message_start", message: { stop_reason: "end_turn", usage: { input_tokens: 2 } } },
+        },
+        {
+          event: "content_block_start",
+          data: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "hmm" } },
+        },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+        {
+          event: "content_block_start",
+          data: { type: "content_block_start", index: 1, content_block: { type: "text", text: "Initial " } },
+        },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 1 } },
+        {
+          event: "content_block_start",
+          data: {
+            type: "content_block_start",
+            index: 2,
+            content_block: { type: "tool_use", id: "toolu_no_delta", name: "ping_tool", input: { ok: true } },
+          },
+        },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 2 } },
+        { event: "message_stop", data: { type: "message_stop" } },
+      ]),
+      { sse: ["data: {invalid-json\n\n"] },
+      { sse: ["data: [1,2,3]\n\n"] },
+      sseResponse([
+        {
+          event: "content_block_start",
+          data: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "", name: "" } },
+        },
+      ]),
+    ]);
+
+    for (const expected of ["timeout", "auth", "invalid_request", "internal"] as const) {
+      const { error } = await drain(
+        transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+      );
+      expect((error as KerfError).code).toBe(expected);
+    }
+
+    const events = await collect(
+      transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }], reasoning: "preserve" })),
+    );
+    expect(reasoningOf(events)).toBe("hmm");
+    expect(textOf(events)).toBe("Initial ");
+    expect(toolCallsOf(events)).toEqual([
+      { id: "toolu_no_delta", name: "ping_tool", arguments: '{"ok":true}' },
+    ]);
+
+    for (let i = 0; i < 3; i += 1) {
+      const { error } = await drain(
+        transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+      );
+      expect((error as KerfError).code).toBe("invalid_output");
+    }
+  });
+
+  it("handles pre-aborted signals, null stream body, and listModels malformed entries/errors", async () => {
+    const aborted = new AbortController();
+    aborted.abort();
+    const { transport } = setup([]);
+
+    expect(
+      (
+        (await transport
+          .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }, { signal: aborted.signal }))
+          .catch((e: unknown) => e)) as KerfError
+      ).code,
+    ).toBe("aborted");
+
+    expect(
+      (
+        (await drain(
+          transport.stream(
+            requestFor({ messages: [{ role: "user", content: "hi" }] }, { signal: aborted.signal }),
+          ),
+        )).error as KerfError
+      ).code,
+    ).toBe("aborted");
+
+    expect(
+      (
+        (await transport.listModels({ signal: aborted.signal }).catch((e: unknown) => e)) as KerfError
+      ).code,
+    ).toBe("aborted");
+
+    expect(await transport.probe({ signal: aborted.signal })).toBe("unreachable");
+
+    const nullBodyTransport = new AnthropicMessagesTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: async () => new Response(null, { status: 200 }),
+    });
+    const nullBodyRes = await drain(
+      nullBodyTransport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    );
+    expect((nullBodyRes.error as KerfError).code).toBe("invalid_output");
+
+    const listSetup = setup([
+      { json: { data: [null, { id: "" }, { id: "claude-opus-5-5", display_name: "Opus" }] } },
+      { status: 500, json: { error: { type: "api_error" } } },
+      { networkError: "fetch failed" },
+    ]);
+    const listed = await listSetup.transport.listModels({ signal: new AbortController().signal });
+    expect(listed.map((m) => m.id)).toEqual(["claude-opus-5-5"]);
+
+    const list500 = await listSetup.transport
+      .listModels({ signal: new AbortController().signal })
+      .catch((e: unknown) => e);
+    expect((list500 as KerfError).code).toBe("provider_unavailable");
+
+    const listNet = await listSetup.transport
+      .listModels({ signal: new AbortController().signal })
+      .catch((e: unknown) => e);
+    expect((listNet as KerfError).code).toBe("provider_unavailable");
+  });
+});

@@ -347,4 +347,25 @@ describe("parseRetryAfter", () => {
     const turnOfCentury = Date.UTC(2099, 11, 31, 23, 59, 0);
     expect(parseRetryAfter("Friday, 01-Jan-00 00:00:00 GMT", turnOfCentury)).toBe(60_000);
   });
+
+  it("returns undefined for HTTP-dates when now is not finite", () => {
+    expect(parseRetryAfter("Fri, 04 Dec 2026 12:00:00 GMT", Number.NaN)).toBeUndefined();
+    expect(parseRetryAfter("Fri, 04 Dec 2026 12:00:00 GMT", Number.POSITIVE_INFINITY)).toBeUndefined();
+  });
+
+  it("strips credentials and path from malformed URL-like route identifiers via fallback sanitizer", () => {
+    const err = new KerfError("auth", {
+      route: {
+        provider: "https://user:super-secret@[bad-host:99999/secret-path?api_key=tok",
+        model: "prefix https://tok:hidden@[bad-host/p?x=1",
+      },
+    });
+    expect(err.route).toEqual({
+      provider: "https://[bad-host:99999",
+      model: "prefix https://[bad-host",
+    });
+    expect(JSON.stringify(err.toJSON())).not.toContain("super-secret");
+    expect(JSON.stringify(err.toJSON())).not.toContain("secret-path");
+    expect(JSON.stringify(err.toJSON())).not.toContain("hidden");
+  });
 });
