@@ -168,18 +168,71 @@ function inspectBody(
     state.matched = true;
     if (state.headers !== undefined) missingSessionEnvelopes.add(state.headers);
   });
-  // The scanner runs before each chunk is enqueued (and at flush, before the
-  // body closes), so the mark exists before the SDK can parse and throw.
-  const passthrough = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      scanner.push(chunk);
-      controller.enqueue(chunk);
+  // A pull-based passthrough rather than `pipeThrough(..., { signal })`: Bun
+  // (1.3.9) ignores a pipe signal that aborts after the pipe loop has started,
+  // leaving both the consumer's read and the upstream reader hanging. Owning the
+  // abort listener keeps the same semantics in every runtime: the consumer's
+  // read rejects with the signal's reason and the upstream reader is cancelled
+  // with it. Reading only on demand keeps backpressure with the consumer.
+  const reader = body.getReader();
+  let finished = false;
+  let onAbort: (() => void) | undefined;
+  const detach = (): void => {
+    if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
+    onAbort = undefined;
+  };
+  const fail = (controller: ReadableStreamDefaultController<Uint8Array>, reason: unknown): void => {
+    if (finished) return;
+    finished = true;
+    detach();
+    controller.error(reason);
+    reader.cancel(reason).catch(() => undefined);
+  };
+  const piped = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        if (!signal) return;
+        if (signal.aborted) {
+          fail(controller, signal.reason);
+          return;
+        }
+        onAbort = () => fail(controller, signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+      },
+      async pull(controller) {
+        let result: ReadableStreamReadResult<Uint8Array>;
+        try {
+          result = await reader.read();
+        } catch (error) {
+          fail(controller, error);
+          return;
+        }
+        if (finished) return;
+        try {
+          // The scanner runs before each chunk is enqueued (and at the end,
+          // before the body closes), so the mark exists before the SDK can
+          // parse and throw.
+          if (result.done) {
+            scanner.end();
+            finished = true;
+            detach();
+            controller.close();
+            return;
+          }
+          scanner.push(result.value);
+          controller.enqueue(result.value);
+        } catch (error) {
+          fail(controller, error);
+        }
+      },
+      cancel(reason) {
+        finished = true;
+        detach();
+        return reader.cancel(reason);
+      },
     },
-    flush() {
-      scanner.end();
-    },
-  });
-  const piped = body.pipeThrough(passthrough, signal ? { signal } : {});
+    { highWaterMark: 0 },
+  );
   const wrapped = new Response(piped, {
     status: response.status,
     statusText: response.statusText,

@@ -74,6 +74,44 @@ describe("OpenCode Go envelope inspection wrapper", () => {
     expect(upstream.state).toEqual({ cancelled: true, reason });
   });
 
+  it("propagates a request signal aborted while the consumer's read is already pending upstream", async () => {
+    const upstream = controlledBody();
+    const abort = new AbortController();
+    const fetch = withOpenCodeGoEnvelopeInspection(() => Promise.resolve(new Response(upstream.body, { status: 400 })));
+    const response = await within(fetch(URL, { method: "POST", body: "{}", signal: abort.signal }), 200);
+    const reader = response.body!.getReader();
+    upstream.push("{\"type\":");
+    expect((await within(reader.read(), 200)).value).toEqual(new TextEncoder().encode("{\"type\":"));
+    const pending = reader.read();
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const reason = new Error("deadline");
+    abort.abort(reason);
+    await expect(within(pending, 200)).rejects.toBe(reason);
+    expect(upstream.state).toEqual({ cancelled: true, reason });
+  });
+
+  it("releases the request signal once an HTTP 400 body ends", async () => {
+    const abort = new AbortController();
+    const added: unknown[] = [];
+    const removed: unknown[] = [];
+    const add = abort.signal.addEventListener.bind(abort.signal);
+    const remove = abort.signal.removeEventListener.bind(abort.signal);
+    abort.signal.addEventListener = ((type: string, listener: EventListener, options?: AddEventListenerOptions) => {
+      added.push(listener);
+      add(type, listener, options);
+    }) as typeof abort.signal.addEventListener;
+    abort.signal.removeEventListener = ((type: string, listener: EventListener) => {
+      removed.push(listener);
+      remove(type, listener);
+    }) as typeof abort.signal.removeEventListener;
+    const fetch = withOpenCodeGoEnvelopeInspection(() => Promise.resolve(new Response(ENVELOPE, { status: 400 })));
+    const response = await fetch(URL, { method: "POST", body: "{}", signal: abort.signal });
+    expect(await response.text()).toBe(ENVELOPE);
+    expect(hasOpenCodeGoMissingSessionEnvelope(response.headers)).toBe(true);
+    expect(added).toHaveLength(1);
+    expect(removed).toEqual(added);
+  });
+
   it("leaves a non-stream request's success response untouched even when labeled as an event stream", async () => {
     const original = new Response(ENVELOPE, { status: 200, headers: { "content-type": "text/event-stream" } });
     const fetch = withOpenCodeGoEnvelopeInspection(() => Promise.resolve(original));
