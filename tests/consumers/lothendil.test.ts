@@ -96,11 +96,17 @@ function buildLothendilRouter(fetchImpl: typeof globalThis.fetch) {
 describe("consumer contract: lothendil", () => {
   it("supports caller-owned sync and async validators without any schema-library dependency", async () => {
     const pkgRaw = await readFile(resolve(process.cwd(), "package.json"), "utf8");
-    const pkg = JSON.parse(pkgRaw) as { dependencies?: Record<string, string> };
-    const runtimeDeps = Object.keys(pkg.dependencies ?? {});
-    expect(runtimeDeps).not.toEqual(
-      expect.arrayContaining(["zod", "valibot", "yup", "ajv", "arktype", "superstruct"]),
-    );
+    const pkg = JSON.parse(pkgRaw) as {
+      dependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+    };
+    const runtimeDeps = [
+      ...Object.keys(pkg.dependencies ?? {}),
+      ...Object.keys(pkg.peerDependencies ?? {}),
+    ];
+    for (const lib of ["zod", "valibot", "arktype", "ajv", "yup", "joi", "superstruct"]) {
+      expect(runtimeDeps).not.toContain(lib);
+    }
 
     const recording = createRecordingFetch([
       {

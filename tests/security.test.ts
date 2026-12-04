@@ -41,6 +41,9 @@ const CANARIES = {
   upstreamBodySecret: "CANARY_UPSTREAM_BODY_2w6x",
   validatorSecret: "CANARY_VALIDATOR_ERR_3y7z",
   customHeaderSecret: "CANARY_CUSTOM_HDR_4a8b",
+  openaiProviderSecretHeader: "CANARY_OAI_PROVIDER_SECRET_5c9d",
+  anthropicProviderSecretHeader: "CANARY_ANT_PROVIDER_SECRET_6e0f",
+  requestSecretHeader: "CANARY_REQ_SECRET_7g1h",
 } as const;
 
 const ALL_CANARIES: readonly string[] = Object.values(CANARIES);
@@ -359,6 +362,7 @@ describe("security and redaction regressions", () => {
           apiKey: CANARIES.openaiKey,
           baseURL: `https://user:${CANARIES.urlUserPass}@openai.example.test/v1?api_key=${CANARIES.urlQueryToken}`,
           defaultModel: "gpt-6-luna",
+          headers: { "x-provider-secret": CANARIES.openaiProviderSecretHeader },
           fetch: recording.fetch,
         }),
         anthropic({
@@ -366,6 +370,7 @@ describe("security and redaction regressions", () => {
           apiKey: CANARIES.anthropicKey,
           baseURL: `https://user:${CANARIES.urlUserPass}@anthropic.example.test/v1?token=${CANARIES.urlQueryToken}`,
           defaultModel: "claude-haiku-5-5",
+          headers: { "x-provider-secret": CANARIES.anthropicProviderSecretHeader },
           fetch: recording.fetch,
         }),
       ],
@@ -376,6 +381,7 @@ describe("security and redaction regressions", () => {
     try {
       await router.complete({
         session: CANARIES.requestSession,
+        headers: { "x-request-secret": CANARIES.requestSecretHeader },
         messages: [{ role: "user", content: "Trigger full exhaustion" }],
       });
     } catch (error) {
@@ -398,6 +404,7 @@ describe("security and redaction regressions", () => {
         openai({
           apiKey: CANARIES.openaiKey,
           defaultModel: "gpt-6-luna",
+          headers: { "x-provider-secret": CANARIES.openaiProviderSecretHeader },
           fetch: recording.fetch,
         }),
         anthropic({
@@ -405,6 +412,7 @@ describe("security and redaction regressions", () => {
           apiKey: CANARIES.anthropicKey,
           baseURL: `https://user:${CANARIES.urlUserPass}@anthropic.example.test/v1?token=${CANARIES.urlQueryToken}`,
           defaultModel: "claude-haiku-5-5",
+          headers: { "x-provider-secret": CANARIES.anthropicProviderSecretHeader },
           fetch: recording.fetch,
         }),
       ],
@@ -414,6 +422,7 @@ describe("security and redaction regressions", () => {
     try {
       for await (const _event of validatorRouter.stream({
         provider: credUrlAnthropicId,
+        headers: { "x-request-secret": CANARIES.requestSecretHeader },
         messages: [{ role: "user", content: "Trigger anthropic stream auth failure" }],
       })) {
         void _event;
@@ -429,6 +438,7 @@ describe("security and redaction regressions", () => {
     try {
       await validatorRouter.completeObject({
         provider: "openai",
+        headers: { "x-request-secret": CANARIES.requestSecretHeader },
         messages: [{ role: "user", content: "Trigger validator failure" }],
         schema: {
           name: "secret_check",
@@ -449,6 +459,7 @@ describe("security and redaction regressions", () => {
     try {
       await validatorRouter.complete({
         provider: credUrlAnthropicId,
+        headers: { "x-request-secret": CANARIES.requestSecretHeader },
         messages: [{ role: "user", content: "Trigger anthropic 400" }],
       });
     } catch (error) {
@@ -456,6 +467,29 @@ describe("security and redaction regressions", () => {
     }
     assertCleanKerfError(caughtAnthropic400);
     expect((caughtAnthropic400 as KerfError).code).toBe("invalid_request");
+
+    // Confirm provider-level and request-level secret headers were actually sent on failing requests
+    expect(recording.requests).toHaveLength(5);
+    expect(recording.requests[0]?.headers["x-provider-secret"]).toBe(
+      CANARIES.openaiProviderSecretHeader,
+    );
+    expect(recording.requests[0]?.headers["x-request-secret"]).toBe(CANARIES.requestSecretHeader);
+    expect(recording.requests[1]?.headers["x-provider-secret"]).toBe(
+      CANARIES.anthropicProviderSecretHeader,
+    );
+    expect(recording.requests[1]?.headers["x-request-secret"]).toBe(CANARIES.requestSecretHeader);
+    expect(recording.requests[2]?.headers["x-provider-secret"]).toBe(
+      CANARIES.anthropicProviderSecretHeader,
+    );
+    expect(recording.requests[2]?.headers["x-request-secret"]).toBe(CANARIES.requestSecretHeader);
+    expect(recording.requests[3]?.headers["x-provider-secret"]).toBe(
+      CANARIES.openaiProviderSecretHeader,
+    );
+    expect(recording.requests[3]?.headers["x-request-secret"]).toBe(CANARIES.requestSecretHeader);
+    expect(recording.requests[4]?.headers["x-provider-secret"]).toBe(
+      CANARIES.anthropicProviderSecretHeader,
+    );
+    expect(recording.requests[4]?.headers["x-request-secret"]).toBe(CANARIES.requestSecretHeader);
 
     // Verify all captured diagnostic hooks contain zero secret canaries
     expect(events.length).toBeGreaterThan(0);
