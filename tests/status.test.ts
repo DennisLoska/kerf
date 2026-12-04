@@ -1,0 +1,154 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  createRouter,
+  custom,
+  KerfError,
+  memoryCooldownStore,
+  openai,
+} from "../src/index.js";
+import type { Transport } from "../src/types.js";
+import { fakeTransport } from "./helpers/fake-transport.js";
+
+const CREDENTIAL_ENV_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENCODE_API_KEY",
+] as const;
+
+const savedEnv = new Map<string, string | undefined>();
+
+beforeEach(() => {
+  savedEnv.clear();
+  for (const key of CREDENTIAL_ENV_KEYS) {
+    savedEnv.set(key, process.env[key]);
+    delete process.env[key];
+  }
+});
+
+afterEach(() => {
+  for (const [key, value] of savedEnv) {
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
+    }
+  }
+});
+
+function providerFor(id: string, transport: Transport): ReturnType<typeof custom> {
+  return custom({ id, defaultModel: `${id}-default`, transport });
+}
+
+async function capture(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+
+  throw new Error("expected status to reject");
+}
+
+describe("router.status", () => {
+  it("reports configured providers, defaults, and cooldowns offline without probing", async () => {
+    const fetchSpy = vi.fn(async () => {
+      throw new Error("status must not perform network requests offline");
+    });
+    const alpha = fakeTransport({ supportsProbe: true, probes: ["ready"] });
+    const cooldowns = memoryCooldownStore();
+    await cooldowns.set({
+      key: "alpha",
+      provider: "alpha",
+      until: Date.now() + 60_000,
+      reason: "rate_limited",
+    });
+    const router = createRouter({
+      providers: [
+        providerFor("alpha", alpha),
+        openai({ id: "cloud", defaultModel: "gpt-test", fetch: fetchSpy }),
+      ],
+      cooldowns,
+    });
+
+    const status = await router.status();
+
+    const alphaStatus = status.providers.find((entry) => entry.provider === "alpha");
+    expect(alphaStatus).toMatchObject({
+      provider: "alpha",
+      configured: true,
+      defaultModel: "alpha-default",
+      health: "unknown",
+    });
+    expect(alphaStatus?.cooldowns).toHaveLength(1);
+    expect(alphaStatus?.cooldowns[0]?.provider).toBe("alpha");
+
+    const cloudStatus = status.providers.find((entry) => entry.provider === "cloud");
+    expect(cloudStatus).toMatchObject({
+      provider: "cloud",
+      configured: false,
+      defaultModel: "gpt-test",
+      health: "unknown",
+    });
+    expect(cloudStatus?.cooldowns).toEqual([]);
+
+    expect(alpha.probeRequests).toHaveLength(0);
+    expect(alpha.completionRequests).toHaveLength(0);
+    expect(alpha.streamRequests).toHaveLength(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("probes only configured providers that implement probe", async () => {
+    const ready = fakeTransport({ probes: ["ready"] });
+    const unreachable = fakeTransport({ probes: ["unreachable"] });
+    const withoutProbe = fakeTransport();
+    const unknown = fakeTransport({ probes: ["unknown"] });
+    const fetchSpy = vi.fn(async () => {
+      throw new Error("unconfigured providers must not be probed");
+    });
+    const router = createRouter({
+      providers: [
+        providerFor("ready", ready),
+        providerFor("unreachable", unreachable),
+        providerFor("without-probe", withoutProbe),
+        providerFor("unknown", unknown),
+        openai({ id: "cloud", defaultModel: "gpt-test", fetch: fetchSpy }),
+      ],
+    });
+
+    const status = await router.status({ probe: true });
+
+    const health = new Map(
+      status.providers.map((entry) => [entry.provider, entry.health] as const),
+    );
+    expect(health.get("ready")).toBe("ready");
+    expect(health.get("unreachable")).toBe("unreachable");
+    expect(health.get("without-probe")).toBe("unknown");
+    expect(health.get("unknown")).toBe("unknown");
+    expect(health.get("cloud")).toBe("unknown");
+
+    expect(ready.probeRequests).toHaveLength(1);
+    expect(unreachable.probeRequests).toHaveLength(1);
+    expect(withoutProbe.probeRequests).toHaveLength(0);
+    expect(unknown.probeRequests).toHaveLength(1);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    for (const transport of [ready, unreachable, withoutProbe, unknown]) {
+      expect(transport.completionRequests).toHaveLength(0);
+      expect(transport.streamRequests).toHaveLength(0);
+    }
+  });
+
+  it("honors a caller abort signal", async () => {
+    const alpha = fakeTransport({ probes: ["ready"] });
+    const router = createRouter({ providers: [providerFor("alpha", alpha)] });
+    const caller = new AbortController();
+    caller.abort();
+
+    const error = await capture(router.status({ probe: true, signal: caller.signal }));
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("aborted");
+    expect(alpha.probeRequests).toHaveLength(0);
+  });
+});

@@ -1,0 +1,184 @@
+import { describe, expect, it } from "vitest";
+
+import { createRouter, custom, KerfError } from "../src/index.js";
+import type { ModelDefinition, Transport } from "../src/types.js";
+import { fakeTransport } from "./helpers/fake-transport.js";
+
+function providerFor(
+  id: string,
+  transport: Transport,
+  options: {
+    defaultModel?: string;
+    allow?: readonly string[];
+    models?: readonly ModelDefinition[];
+  } = {},
+): ReturnType<typeof custom> {
+  return custom({
+    id,
+    defaultModel: options.defaultModel ?? `${id}-default`,
+    transport,
+    ...(options.allow !== undefined ? { allow: options.allow } : {}),
+    ...(options.models !== undefined ? { models: options.models } : {}),
+  });
+}
+
+async function capture(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+
+  throw new Error("expected listModels to reject");
+}
+
+describe("router.listModels", () => {
+  it("merges configured models and defaults offline with provider and allowed flags", async () => {
+    const alpha = fakeTransport({
+      supportsListModels: true,
+      listings: [[{ id: "ignored-discovered" }]],
+    });
+    const beta = fakeTransport();
+    const router = createRouter({
+      providers: [
+        providerFor("alpha", alpha, {
+          allow: ["alpha-*"],
+          models: [{ id: "alpha-a", name: "Alpha A" }, { id: "other-model" }],
+        }),
+        providerFor("beta", beta, { models: [{ id: "beta-a" }] }),
+      ],
+    });
+
+    const catalog = await router.listModels();
+
+    expect(catalog.models).toHaveLength(5);
+    expect(alpha.listingRequests).toHaveLength(0);
+    expect(beta.listingRequests).toHaveLength(0);
+
+    const alphaDefault = catalog.models.find(
+      (model) => model.provider === "alpha" && model.id === "alpha-default",
+    );
+    expect(alphaDefault).toMatchObject({ provider: "alpha", allowed: true });
+
+    const alphaA = catalog.models.find((model) => model.id === "alpha-a");
+    expect(alphaA).toMatchObject({ provider: "alpha", name: "Alpha A", allowed: true });
+
+    const other = catalog.models.find((model) => model.id === "other-model");
+    expect(other).toMatchObject({ provider: "alpha", allowed: false });
+
+    const betaDefault = catalog.models.find(
+      (model) => model.provider === "beta" && model.id === "beta-default",
+    );
+    expect(betaDefault).toMatchObject({ provider: "beta", allowed: true });
+
+    expect(catalog.models.find((model) => model.id === "beta-a")).toMatchObject({
+      provider: "beta",
+      allowed: true,
+    });
+  });
+
+  it("keeps duplicate model IDs on distinct providers distinct", async () => {
+    const router = createRouter({
+      providers: [
+        providerFor("alpha", fakeTransport(), {
+          defaultModel: "shared",
+          models: [{ id: "shared" }],
+        }),
+        providerFor("beta", fakeTransport(), {
+          defaultModel: "shared",
+          models: [{ id: "shared" }],
+        }),
+      ],
+    });
+
+    const catalog = await router.listModels();
+
+    const shared = catalog.models
+      .filter((model) => model.id === "shared")
+      .map((model) => model.provider)
+      .sort();
+
+    expect(shared).toEqual(["alpha", "beta"]);
+  });
+
+  it("refreshes only providers with a listing capability and retains configured metadata", async () => {
+    const alpha = fakeTransport({
+      listings: [[{ id: "alpha-a" }, { id: "alpha-discovered", name: "Discovered" }]],
+    });
+    const beta = fakeTransport();
+    const gamma = fakeTransport({
+      listings: [{ error: new Error("listing failed") }],
+    });
+    const router = createRouter({
+      providers: [
+        providerFor("alpha", alpha, {
+          allow: ["alpha-*"],
+          models: [
+            {
+              id: "alpha-a",
+              name: "Configured A",
+              capabilities: { tools: true },
+            },
+          ],
+        }),
+        providerFor("beta", beta, { models: [{ id: "beta-configured" }] }),
+        providerFor("gamma", gamma, { models: [{ id: "gamma-configured" }] }),
+      ],
+    });
+
+    const catalog = await router.listModels({ refresh: true });
+
+    expect(alpha.listingRequests).toHaveLength(1);
+    expect(beta.listingRequests).toHaveLength(0);
+    expect(gamma.listingRequests).toHaveLength(1);
+
+    expect(catalog.models.find((model) => model.id === "alpha-a")).toMatchObject({
+      provider: "alpha",
+      name: "Configured A",
+      capabilities: { tools: true },
+    });
+
+    expect(catalog.models.find((model) => model.id === "alpha-discovered")).toMatchObject({
+      provider: "alpha",
+      name: "Discovered",
+      allowed: true,
+    });
+
+    expect(catalog.models.find((model) => model.id === "beta-configured")).toMatchObject({
+      provider: "beta",
+    });
+
+    expect(catalog.models.find((model) => model.id === "gamma-configured")).toMatchObject({
+      provider: "gamma",
+    });
+  });
+
+  it("filters the catalog by provider", async () => {
+    const router = createRouter({
+      providers: [
+        providerFor("alpha", fakeTransport(), { models: [{ id: "alpha-only" }] }),
+        providerFor("beta", fakeTransport(), { models: [{ id: "beta-only" }] }),
+      ],
+    });
+
+    const catalog = await router.listModels({ provider: "beta" });
+
+    expect(catalog.models.length).toBeGreaterThan(0);
+    expect(catalog.models.every((model) => model.provider === "beta")).toBe(true);
+    expect(catalog.models.some((model) => model.id === "beta-only")).toBe(true);
+    expect(catalog.models.some((model) => model.id === "alpha-only")).toBe(false);
+  });
+
+  it("honors a caller abort signal", async () => {
+    const alpha = fakeTransport({ listings: [[{ id: "alpha-discovered" }]] });
+    const router = createRouter({ providers: [providerFor("alpha", alpha)] });
+    const caller = new AbortController();
+    caller.abort();
+
+    const error = await capture(router.listModels({ refresh: true, signal: caller.signal }));
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("aborted");
+    expect(alpha.listingRequests).toHaveLength(0);
+  });
+});

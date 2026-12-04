@@ -244,7 +244,10 @@ function normalizePolicy(partial?: Partial<RoutingPolicy>): RoutingPolicy {
       partial?.cooldownOn !== undefined
         ? [...partial.cooldownOn]
         : [...DEFAULT_ROUTING_POLICY.cooldownOn],
-    defaultCooldownMs: partial?.defaultCooldownMs ?? DEFAULT_ROUTING_POLICY.defaultCooldownMs,
+    defaultCooldownMs: partial?.defaultCooldownMs ?? Math.min(
+      DEFAULT_ROUTING_POLICY.defaultCooldownMs,
+      partial?.maxCooldownMs ?? DEFAULT_ROUTING_POLICY.maxCooldownMs,
+    ),
     maxCooldownMs: partial?.maxCooldownMs ?? DEFAULT_ROUTING_POLICY.maxCooldownMs,
     maxAttempts: partial?.maxAttempts ?? DEFAULT_ROUTING_POLICY.maxAttempts,
     retry: {
