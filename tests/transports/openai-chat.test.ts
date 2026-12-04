@@ -948,6 +948,47 @@ describe("OpenAIChatTransport retry policy", () => {
     expect((socketError as KerfError).route).toEqual(route);
   });
 
+  it("does not classify UND_ERR_RESPONSE_STATUS_CODE as provider_unavailable", async () => {
+    const directTransport = new OpenAIChatTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: async () => {
+        throw Object.assign(new Error("response status code error"), {
+          code: "UND_ERR_RESPONSE_STATUS_CODE",
+        });
+      },
+    });
+
+    const directError = await directTransport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(directError).toBeInstanceOf(KerfError);
+    expect((directError as KerfError).code).toBe("internal");
+    expect((directError as KerfError).code).not.toBe("provider_unavailable");
+    expect((directError as KerfError).route).toEqual(route);
+
+    const wrappedTransport = new OpenAIChatTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: async () => {
+        const cause = Object.assign(new Error("response status code error"), {
+          code: "UND_ERR_RESPONSE_STATUS_CODE",
+        });
+        throw new TypeError("fetch failed", { cause });
+      },
+    });
+
+    const wrappedError = await wrappedTransport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(wrappedError).toBeInstanceOf(KerfError);
+    expect((wrappedError as KerfError).code).toBe("internal");
+    expect((wrappedError as KerfError).code).not.toBe("provider_unavailable");
+    expect((wrappedError as KerfError).route).toEqual(route);
+  });
+
   it("classifies non-network custom fetch errors as internal and propagates KerfError causes", async () => {
     const ssrfTransport = new OpenAIChatTransport({
       apiKey: API_KEY,
