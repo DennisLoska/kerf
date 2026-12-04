@@ -455,7 +455,7 @@ export function fileCooldownStore(options?: { path?: string; lockTimeoutMs?: num
 2. Errors and hooks never contain raw API keys, auth headers, credential-bearing URLs, or unsanitized raw SDK error dumps. `KerfError.toJSON()` outputs only allowlisted sanitized fields.
 3. Custom `fetch` is honored for ALL provider HTTP operations (completions, streaming, model listing, probing) so consumer SSRF guards (e.g. `basho`) are never bypassed.
 4. No import-time filesystem reads, env reads, or network calls.
-5. Portable standard Node built-ins (`node:fs/promises`, `node:os`, `node:path`, `node:crypto`) — zero `Bun.*` runtime coupling, works identically in Node >= 20 and Bun.
+5. Portable standard Node built-ins (`node:fs/promises`, `node:os`, `node:path`, `node:crypto`) — zero `Bun.*` runtime coupling, works identically in Node >= 22.13 and Bun.
 
 ---
 
@@ -473,8 +473,8 @@ export function fileCooldownStore(options?: { path?: string; lockTimeoutMs?: num
 - **Runtime dependency:** `openai` only. Zero `zod` runtime or peer dependency.
 - **Build:** `tsc -p tsconfig.build.json` emitting ESM `.js`, `.d.ts`, `.d.ts.map`, `.js.map` under `dist/`.
 - **Package exports:** `"."` → `{ types: "./dist/index.d.ts", import: "./dist/index.js" }`, `"files": ["dist", "README.md", "LICENSE"]`, `"publishConfig": { "access": "public" }`, `"sideEffects": false`.
-- **Testing:** Vitest (runs on Node >= 20 and Bun) with `@vitest/coverage-v8`, targeting >= 90% line coverage and >= 85% branch coverage, plus real cross-process file-cooldown tests and consumer contract tests covering `basho`, `lothendil`, and `telos` shapes.
-- **CI:** `.github/workflows/ci.yml` running `typecheck`, `lint`, `test:coverage`, `build`, `npm pack --dry-run`, and tarball import verification on Node 20/22 + Bun.
+- **Testing:** Vitest (runs on Node >= 22.13 and Bun) with `@vitest/coverage-v8`, targeting >= 90% line coverage and >= 85% branch coverage, plus real cross-process file-cooldown tests and consumer contract tests covering `basho`, `lothendil`, and `telos` shapes.
+- **CI:** `.github/workflows/ci.yml` running `typecheck`, `lint`, `test:coverage`, `build`, `npm pack --dry-run`, and tarball import verification on Node 22/24 + Bun.
 
 ---
 
