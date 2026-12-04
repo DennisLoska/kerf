@@ -10,7 +10,7 @@ import {
   openai,
   RoutesExhaustedError,
 } from "../../src/index.js";
-import type { ModelMatcher, StreamEvent, Transport } from "../../src/types.js";
+import type { ModelMatcher, RouterEvent, StreamEvent, Transport } from "../../src/types.js";
 import { fakeTransport } from "../helpers/fake-transport.js";
 import { createRecordingFetch, sseData } from "../helpers/fetch.js";
 
@@ -478,5 +478,63 @@ describe("router.stream", () => {
         .join(""),
     ).toBe("recovered");
     fallbackRecording.assertExhausted();
+  });
+
+  it("disposes deadlines upon finish so slow consumers draining after finish do not time out", async () => {
+    vi.useFakeTimers();
+    try {
+      let returned = false;
+      const events: RouterEvent[] = [];
+      const primary: Transport = {
+        async complete() {
+          throw new Error("unexpected complete");
+        },
+        stream(request) {
+          const items: StreamEvent[] = [
+            { type: "start", route: request.route },
+            { type: "text-delta", text: "done" },
+            { type: "finish", route: request.route, reason: "stop" },
+          ];
+          let index = 0;
+          return {
+            [Symbol.asyncIterator]() {
+              return {
+                async next() {
+                  if (index < items.length) {
+                    return { value: items[index++]!, done: false };
+                  }
+                  return { value: undefined, done: true };
+                },
+                async return() {
+                  returned = true;
+                  throw new Error("post-finish close error");
+                },
+              };
+            },
+          };
+        },
+      };
+      const router = createRouter({
+        providers: [providerFor("primary", primary)],
+        timeoutMs: 30,
+        hooks: { onEvent: (event) => events.push(event) },
+      });
+
+      const received: StreamEvent[] = [];
+      for await (const event of router.stream(REQUEST)) {
+        received.push(event);
+        if (event.type === "finish") {
+          expect(vi.getTimerCount()).toBe(0);
+          await vi.advanceTimersByTimeAsync(100);
+        }
+      }
+
+      expect(received.map((event) => event.type)).toEqual(["start", "text-delta", "finish"]);
+      expect(returned).toBe(true);
+      expect(events.some((event) => event.type === "attempt-failed")).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

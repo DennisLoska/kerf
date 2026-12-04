@@ -250,4 +250,74 @@ describe("router hooks", () => {
     expect(serialized).not.toContain("authorization");
     expect(serialized).not.toContain("Bearer");
   });
+
+  it("invokes prototype methods on a class-instance hooks object with this bound", async () => {
+    class ClassHooks {
+      readonly events: RouterEvent[] = [];
+      readonly fallbacks: FallbackEvent[] = [];
+
+      onEvent(event: RouterEvent): void {
+        this.events.push(event);
+      }
+
+      onFallback(event: FallbackEvent): void {
+        this.fallbacks.push(event);
+      }
+    }
+
+    const primary = fakeTransport({
+      completions: [{ error: new KerfError("rate_limited", { retryAfterMs: 1_000 }) }],
+    });
+    const secondary = fakeTransport({ completions: [{ text: "secondary-ok" }] });
+    const hooks = new ClassHooks();
+    const router = createRouter({
+      providers: [providerFor("primary", primary), providerFor("secondary", secondary)],
+      hooks,
+    });
+
+    await router.complete(REQUEST);
+
+    expect(hooks.events.map((event) => event.type)).toEqual([
+      "attempt-start",
+      "attempt-failed",
+      "cooldown-set",
+      "fallback",
+      "attempt-start",
+    ]);
+    expect(hooks.fallbacks).toHaveLength(1);
+    expect(hooks.fallbacks[0]?.to.provider).toBe("secondary");
+  });
+
+  it("preserves this binding for object-literal hook methods", async () => {
+    const primary = fakeTransport({
+      completions: [{ error: new KerfError("provider_unavailable") }],
+    });
+    const secondary = fakeTransport({ completions: [{ text: "secondary-ok" }] });
+    const hooks = {
+      events: [] as RouterEvent[],
+      fallbacks: [] as FallbackEvent[],
+      onEvent(event: RouterEvent) {
+        this.events.push(event);
+      },
+      onFallback(event: FallbackEvent) {
+        this.fallbacks.push(event);
+      },
+    };
+    const router = createRouter({
+      providers: [providerFor("primary", primary), providerFor("secondary", secondary)],
+      hooks,
+    });
+
+    await router.complete(REQUEST);
+
+    expect(hooks.events.map((event) => event.type)).toEqual([
+      "attempt-start",
+      "attempt-failed",
+      "cooldown-set",
+      "fallback",
+      "attempt-start",
+    ]);
+    expect(hooks.fallbacks).toHaveLength(1);
+    expect(hooks.fallbacks[0]?.reason).toBe("provider_unavailable");
+  });
 });

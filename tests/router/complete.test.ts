@@ -546,4 +546,68 @@ describe("router.complete", () => {
     expect(fallbackHeaders?.["x-opencode-session"]).toBeUndefined();
     expect(JSON.stringify(fallbackHeaders)).not.toContain("primary-secret");
   });
+
+  it("does not write a cooldown or emit cooldown-set when cooldown duration is zero", async () => {
+    const primary = fakeTransport({
+      completions: [
+        { error: new KerfError("rate_limited", { retryAfterMs: 0 }) },
+        { error: new KerfError("provider_unavailable") },
+      ],
+    });
+    const secondary = fakeTransport({
+      completions: [{ text: "secondary-1" }, { text: "secondary-2" }],
+    });
+    const baseStore = memoryCooldownStore();
+    const setSpy = vi.fn(baseStore.set);
+    const spyStore: CooldownStore = {
+      get: baseStore.get,
+      set: setSpy,
+      list: baseStore.list,
+    };
+    const events: RouterEvent[] = [];
+    const router = createRouter({
+      providers: [providerFor("primary", primary), providerFor("secondary", secondary)],
+      cooldowns: spyStore,
+      policy: { defaultCooldownMs: 0 },
+      hooks: { onEvent: (event) => events.push(event) },
+    });
+
+    const first = await router.complete(REQUEST);
+    const second = await router.complete(REQUEST);
+
+    expect(first.text).toBe("secondary-1");
+    expect(second.text).toBe("secondary-2");
+    expect(setSpy).not.toHaveBeenCalled();
+    expect(events.some((event) => event.type === "cooldown-set")).toBe(false);
+  });
+
+  it("does not fall back when fallback is false with no provider or model override", async () => {
+    const primary = fakeTransport({ completions: [{ error: new KerfError("rate_limited") }] });
+    const secondary = fakeTransport({ completions: [{ text: "unused" }] });
+    const router = createRouter({
+      providers: [providerFor("primary", primary), providerFor("secondary", secondary)],
+    });
+
+    const error = await capture(router.complete({ ...REQUEST, fallback: false }));
+
+    expect(error).toBeInstanceOf(RoutesExhaustedError);
+    expect(primary.completionRequests).toHaveLength(1);
+    expect(secondary.completionRequests).toHaveLength(0);
+  });
+
+  it("throws auth without falling back when primary is unconfigured and fallback is false", async () => {
+    const secondary = fakeTransport({ completions: [{ text: "unused" }] });
+    const router = createRouter({
+      providers: [
+        openai({ id: "cloud", defaultModel: "gpt-test" }),
+        providerFor("secondary", secondary),
+      ],
+    });
+
+    const error = await capture(router.complete({ ...REQUEST, fallback: false }));
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("auth");
+    expect(secondary.completionRequests).toHaveLength(0);
+  });
 });

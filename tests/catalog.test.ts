@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { createRouter, custom, KerfError } from "../src/index.js";
+import { createRouter, custom, KerfError, openai, opencodeGo } from "../src/index.js";
 import type { ModelDefinition, Transport } from "../src/types.js";
 import { fakeTransport } from "./helpers/fake-transport.js";
+import { createRecordingFetch } from "./helpers/fetch.js";
 
 function providerFor(
   id: string,
@@ -307,5 +308,134 @@ describe("router.listModels", () => {
 
     expect(error).toBeInstanceOf(KerfError);
     expect((error as KerfError).code).toBe("aborted");
+  });
+
+  it("sends merged router and provider headers when refreshing models", async () => {
+    const recording = createRecordingFetch([
+      { json: { object: "list", data: [{ id: "gpt-4.1" }] } },
+    ]);
+    const router = createRouter({
+      headers: { "x-router": "from-router", "x-shared": "router" },
+      providers: [
+        openai({
+          apiKey: "oai-key",
+          defaultModel: "gpt-4.1",
+          headers: { "x-shared": "provider", "x-provider": "from-provider" },
+          fetch: recording.fetch,
+        }),
+      ],
+    });
+
+    await router.listModels({ refresh: true });
+
+    expect(recording.requests).toHaveLength(1);
+    expect(recording.requests[0]?.headers["x-router"]).toBe("from-router");
+    expect(recording.requests[0]?.headers["x-shared"]).toBe("provider");
+    expect(recording.requests[0]?.headers["x-provider"]).toBe("from-provider");
+    recording.assertExhausted();
+  });
+
+  it("falls back to router timeoutMs when options.timeoutMs is explicitly undefined", async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      const alpha: Transport = {
+        async complete() {
+          throw new Error("unexpected complete");
+        },
+        stream() {
+          throw new Error("unexpected stream");
+        },
+        async listModels({ signal }) {
+          capturedSignal = signal;
+          return new Promise(() => {});
+        },
+      };
+      const router = createRouter({
+        providers: [providerFor("alpha", alpha)],
+        timeoutMs: 30,
+      });
+
+      const pending = router.listModels({ refresh: true, timeoutMs: undefined });
+      const rejection = expect(pending).rejects.toMatchObject({ code: "timeout" });
+
+      await vi.advanceTimersByTimeAsync(30);
+      await rejection;
+
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resolves opencode-go model protocols on refresh using defaults and protocol overrides", async () => {
+    const recording = createRecordingFetch([
+      {
+        json: {
+          object: "list",
+          data: [
+            { id: "deepseek-v4.1-flash" },
+            { id: "claude-haiku-5-5" },
+            { id: "custom-anthropic" },
+          ],
+        },
+      },
+    ]);
+    const router = createRouter({
+      providers: [
+        opencodeGo({
+          apiKey: "oc-key",
+          defaultModel: "deepseek-v4.1-flash",
+          protocols: { "custom-anthropic": "anthropic-messages" },
+          fetch: recording.fetch,
+        }),
+      ],
+    });
+
+    const catalog = await router.listModels({ refresh: true });
+
+    expect(catalog.models.find((model) => model.id === "claude-haiku-5-5")?.protocol).toBe(
+      "anthropic-messages",
+    );
+    expect(catalog.models.find((model) => model.id === "deepseek-v4.1-flash")?.protocol).toBe(
+      "openai-chat",
+    );
+    expect(catalog.models.find((model) => model.id === "custom-anthropic")?.protocol).toBe(
+      "anthropic-messages",
+    );
+    recording.assertExhausted();
+  });
+
+  it("keeps transport protocol for unmapped opencode-go discovered models when strictProtocols is true", async () => {
+    const recording = createRecordingFetch([
+      {
+        json: {
+          object: "list",
+          data: [{ id: "deepseek-v4.1-flash" }, { id: "unmapped-model" }],
+        },
+      },
+    ]);
+    const router = createRouter({
+      providers: [
+        opencodeGo({
+          apiKey: "oc-key",
+          defaultModel: "deepseek-v4.1-flash",
+          strictProtocols: true,
+          protocols: { "deepseek-v4.1-flash": "openai-chat" },
+          fetch: recording.fetch,
+        }),
+      ],
+    });
+
+    const catalog = await router.listModels({ refresh: true });
+
+    expect(catalog.models.find((model) => model.id === "deepseek-v4.1-flash")?.protocol).toBe(
+      "openai-chat",
+    );
+    expect(catalog.models.find((model) => model.id === "unmapped-model")?.protocol).toBe(
+      "openai-chat",
+    );
+    recording.assertExhausted();
   });
 });

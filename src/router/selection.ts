@@ -27,6 +27,8 @@ export function selectRoutes(config: NormalizedRouterConfig, request: RequestOpt
     if (owners.length !== 1) throw new KerfError("route_unresolved");
     const owner = owners[0]!;
     route = { provider: owner.id, model: prefixed.length ? model.slice(owner.id.length + 1) : model };
+  } else if (request.fallback === false) {
+    return { routes: [ladder[0]!], pinned: true };
   } else {
     return { routes: ladder, pinned: false };
   }

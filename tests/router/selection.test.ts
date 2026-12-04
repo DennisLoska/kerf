@@ -61,6 +61,15 @@ describe("selectRoutes", () => {
     ]);
   });
 
+  it("pins only the first ladder route when fallback is false with no override", () => {
+    const config = build([provider("alpha"), provider("beta")], ["beta", "alpha"]);
+
+    const selection = selectRoutes(config, { fallback: false });
+
+    expect(selection.pinned).toBe(true);
+    expect(selection.routes).toEqual([{ provider: "beta", model: "beta-default" }]);
+  });
+
   it("selects a provider's default model for a provider-only override", () => {
     const config = build([provider("alpha"), provider("beta")]);
 

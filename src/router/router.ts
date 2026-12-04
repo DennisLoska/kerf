@@ -16,7 +16,7 @@ import { completeStructured } from "../structured/structured.js";
 import type { StructuredCapabilityMemo } from "../structured/structured.js";
 import type {
   AttemptFailure, Completion, CompletionRequest, Cooldown, CooldownStore, ErrorCode, FallbackEvent,
-  RequestOptions, Route, Router, RouterConfig, RouterEvent, StreamEvent, Transport, TransportRequest,
+  RequestOptions, Route, Router, RouterConfig, RouterEvent, RouterHooks, StreamEvent, Transport, TransportRequest,
 } from "../types.js";
 import { cancellable, checkDeadline, createAttemptDeadline, requestDeadline } from "./deadline.js";
 import type { Deadline } from "./deadline.js";
@@ -37,9 +37,14 @@ function safeCooldown(cooldown: Cooldown): Cooldown {
     until: cooldown.until, reason: cooldown.reason };
 }
 
-function notify<T>(hook: ((event: T) => void) | undefined, event: T): void {
+function notify<T>(
+  hooks: RouterHooks | undefined,
+  invoke: (target: RouterHooks, event: T) => unknown,
+  event: T,
+): void {
+  if (!hooks) return;
   try {
-    Promise.resolve(hook?.(structuredClone(event))).catch(() => {});
+    Promise.resolve(invoke(hooks, structuredClone(event))).catch(() => {});
   } catch {
     // Observability must not interfere with routing.
   }
@@ -179,9 +184,11 @@ class RequestRun {
       const hint = normalized.retryAfterMs;
       const duration = Math.min(hint !== undefined && Number.isFinite(hint) && hint >= 0 ? hint : this.config.policy.defaultCooldownMs,
         this.config.policy.maxCooldownMs);
-      const cooldown: Cooldown = { key, provider: route.provider, until: Date.now() + duration, reason: normalized.code };
-      await this.bounded(() => this.cooldowns.set(cooldown));
-      this.emit({ type: "cooldown-set", cooldown: safeCooldown(cooldown) });
+      if (duration > 0) {
+        const cooldown: Cooldown = { key, provider: route.provider, until: Date.now() + duration, reason: normalized.code };
+        await this.bounded(() => this.cooldowns.set(cooldown));
+        this.emit({ type: "cooldown-set", cooldown: safeCooldown(cooldown) });
+      }
     }
     this.check(route);
     return normalized;
@@ -271,14 +278,22 @@ class RequestRun {
       let committed = false;
       let failure: KerfError;
       let finished = false;
+      let drained = false;
       try {
         const prepared = await this.prepare(candidate, request, signal);
         iterator = prepared.transport.stream(prepared.request)[Symbol.asyncIterator]();
         while (true) {
           const next = await cancellable(() => iterator!.next(), signal);
           checkDeadline(deadline, this.options.signal, candidate.route);
-          if (next.done) { finished = true; return; }
+          if (next.done) { drained = true; finished = true; return; }
           committed = true;
+          if (next.value.type === "finish") {
+            finished = true;
+            deadline.dispose();
+            this.dispose();
+            yield next.value;
+            return;
+          }
           yield next.value;
         }
       } catch (error) {
@@ -287,6 +302,8 @@ class RequestRun {
       } finally {
         if (!finished) {
           controller.abort();
+        }
+        if (!drained) {
           // A non-cooperative iterator may never settle return(); do not wait indefinitely.
           try { Promise.resolve(iterator?.return?.()).catch(() => {}); } catch { /* cleanup */ }
         }
@@ -299,12 +316,15 @@ class RequestRun {
 
 export function createRouter(input: RouterConfig): Router {
   const config = normalizeConfig(input);
-  const providers = config.providers.map(createRuntimeProvider);
+  const providers = config.providers.map(provider => createRuntimeProvider({
+    ...provider,
+    headers: mergeHeaders(config.headers, provider.headers),
+  }));
   const runtimes = new Map(providers.map(provider => [provider.id, provider]));
-  const hooks = { ...config.hooks };
-  const emit = (event: RouterEvent): void => notify(hooks.onEvent, event);
+  const hooks = config.hooks;
+  const emit = (event: RouterEvent): void => notify(hooks, (target, payload) => target.onEvent?.(payload), event);
   const fallback = (event: FallbackEvent): void => {
-    notify(hooks.onFallback, event);
+    notify(hooks, (target, payload) => target.onFallback?.(payload), event);
     emit({ type: "fallback", event });
   };
   const cooldowns = protectedStore(config.cooldowns ?? memoryCooldownStore(), emit);
@@ -361,7 +381,7 @@ export function createRouter(input: RouterConfig): Router {
         }, run.deadline);
       }, true), memo);
     },
-    listModels(options) { return buildCatalog(providers, { timeoutMs: config.timeoutMs, ...options }); },
-    status(options) { return buildStatus(providers, cooldowns, { timeoutMs: config.timeoutMs, ...options }); },
+    listModels(options) { return buildCatalog(providers, { ...options, timeoutMs: options?.timeoutMs ?? config.timeoutMs }); },
+    status(options) { return buildStatus(providers, cooldowns, { ...options, timeoutMs: options?.timeoutMs ?? config.timeoutMs }); },
   };
 }

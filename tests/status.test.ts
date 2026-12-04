@@ -7,8 +7,9 @@ import {
   memoryCooldownStore,
   openai,
 } from "../src/index.js";
-import type { Transport } from "../src/types.js";
+import type { Route, Transport } from "../src/types.js";
 import { fakeTransport } from "./helpers/fake-transport.js";
+import { createRecordingFetch } from "./helpers/fetch.js";
 
 const CREDENTIAL_ENV_KEYS = [
   "ANTHROPIC_API_KEY",
@@ -39,13 +40,14 @@ afterEach(() => {
 function providerFor(
   id: string,
   transport: Transport,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; quotaScope?: (route: Route) => string } = {},
 ): ReturnType<typeof custom> {
   return custom({
     id,
     defaultModel: `${id}-default`,
     transport,
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.quotaScope !== undefined ? { quotaScope: options.quotaScope } : {}),
   });
 }
 
@@ -277,5 +279,99 @@ describe("router.status", () => {
 
     expect(error).toBeInstanceOf(KerfError);
     expect((error as KerfError).code).toBe("aborted");
+  });
+
+  it("sends merged router and provider headers when probing providers", async () => {
+    const recording = createRecordingFetch([
+      { json: { object: "list", data: [{ id: "gpt-4.1" }] } },
+    ]);
+    const router = createRouter({
+      headers: { "x-router": "from-router", "x-shared": "router" },
+      providers: [
+        openai({
+          apiKey: "oai-key",
+          defaultModel: "gpt-4.1",
+          headers: { "x-shared": "provider", "x-provider": "from-provider" },
+          fetch: recording.fetch,
+        }),
+      ],
+    });
+
+    const status = await router.status({ probe: true });
+
+    expect(status.providers[0]?.health).toBe("ready");
+    expect(recording.requests).toHaveLength(1);
+    expect(recording.requests[0]?.headers["x-router"]).toBe("from-router");
+    expect(recording.requests[0]?.headers["x-shared"]).toBe("provider");
+    expect(recording.requests[0]?.headers["x-provider"]).toBe("from-provider");
+    recording.assertExhausted();
+  });
+
+  it("falls back to router timeoutMs when options.timeoutMs is explicitly undefined", async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      const alpha: Transport = {
+        async complete() {
+          throw new Error("unexpected complete");
+        },
+        stream() {
+          throw new Error("unexpected stream");
+        },
+        async probe({ signal }) {
+          capturedSignal = signal;
+          return new Promise(() => {});
+        },
+      };
+      const router = createRouter({
+        providers: [providerFor("alpha", alpha)],
+        timeoutMs: 30,
+      });
+
+      const pending = router.status({ probe: true, timeoutMs: undefined });
+      const rejection = expect(pending).rejects.toMatchObject({ code: "timeout" });
+
+      await vi.advanceTimersByTimeAsync(30);
+      await rejection;
+
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports active cooldowns shared via a custom quotaScope across all sharing providers", async () => {
+    const sharedScope = (): string => "shared-bucket";
+    const cooldowns = memoryCooldownStore();
+    const until = Date.now() + 60_000;
+    await cooldowns.set({
+      key: "shared-bucket",
+      provider: "primary",
+      until,
+      reason: "rate_limited",
+    });
+    const router = createRouter({
+      providers: [
+        providerFor("primary", fakeTransport(), { quotaScope: sharedScope }),
+        providerFor("secondary", fakeTransport(), { quotaScope: sharedScope }),
+        providerFor("other", fakeTransport()),
+      ],
+      cooldowns,
+    });
+
+    const status = await router.status();
+
+    const primaryStatus = status.providers.find((entry) => entry.provider === "primary");
+    const secondaryStatus = status.providers.find((entry) => entry.provider === "secondary");
+    const otherStatus = status.providers.find((entry) => entry.provider === "other");
+
+    expect(primaryStatus?.cooldowns).toEqual([
+      { key: "shared-bucket", provider: "primary", until, reason: "rate_limited" },
+    ]);
+    expect(secondaryStatus?.cooldowns).toEqual([
+      { key: "shared-bucket", provider: "primary", until, reason: "rate_limited" },
+    ]);
+    expect(otherStatus?.cooldowns).toEqual([]);
   });
 });

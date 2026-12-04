@@ -28,8 +28,20 @@ export async function buildStatus(providers: readonly RuntimeProvider[], cooldow
           attempt.dispose();
         }
       }
-      return { provider: provider.id, configured, defaultModel: provider.config.defaultModel, health,
-        cooldowns: active.filter(entry => entry.provider === provider.id && entry.until > Date.now()).map(entry => ({ ...entry })) };
+      const now = Date.now();
+      const scopeKey = provider.config.quotaScope?.({ provider: provider.id, model: provider.config.defaultModel }) ?? provider.id;
+      const matched = new Map(
+        active
+          .filter(entry => entry.until > now && (entry.provider === provider.id || entry.key === scopeKey))
+          .map(entry => [entry.key, { ...entry }] as const),
+      );
+      return {
+        provider: provider.id,
+        configured,
+        defaultModel: provider.config.defaultModel,
+        health,
+        cooldowns: [...matched.values()],
+      };
     }));
     checkDeadline(deadline, options.signal);
     return { providers: statuses };

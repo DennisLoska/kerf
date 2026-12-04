@@ -1,4 +1,5 @@
 import { matchesModel } from "./config.js";
+import { resolveOpenCodeProtocol } from "./providers/index.js";
 import type { RuntimeProvider } from "./providers/index.js";
 import { cancellable, checkDeadline, createAttemptDeadline, requestDeadline } from "./router/deadline.js";
 import type { Catalog, CatalogOptions, ModelDefinition } from "./types.js";
@@ -20,7 +21,19 @@ export async function buildCatalog(providers: readonly RuntimeProvider[], option
           }, attempt.signal);
           checkDeadline(deadline, options.signal);
           if (!attempt.signal.aborted && attempt.remainingMs() > 0) {
-            for (const model of discovered) entries.set(model.id, model);
+            for (const model of discovered) {
+              if (provider.config.kind === "opencode-go") {
+                let protocol = model.protocol;
+                try {
+                  protocol = resolveOpenCodeProtocol(provider.config, model.id);
+                } catch {
+                  // Preserve transport's reported protocol when strictProtocols rejects an unmapped model.
+                }
+                entries.set(model.id, protocol !== undefined ? { ...model, protocol } : model);
+              } else {
+                entries.set(model.id, model);
+              }
+            }
           }
         } catch {
           checkDeadline(deadline, options.signal);
