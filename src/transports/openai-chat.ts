@@ -4,6 +4,7 @@ import OpenAI, {
   APIError,
   APIUserAbortError,
 } from "openai";
+import type { ClientOptions } from "openai";
 import type {
   ChatCompletion,
   ChatCompletionAssistantMessageParam,
@@ -527,6 +528,57 @@ function mapTransportError(
   return new KerfError("internal", route !== undefined ? { route } : undefined);
 }
 
+class IsolatedOpenAI extends OpenAI {
+  private readonly explicitApiKey: string;
+
+  constructor(options: ClientOptions, apiKey: string) {
+    super(options);
+    this.explicitApiKey = apiKey;
+    // Neutralize any ambient OPENAI_CUSTOM_HEADERS merged into _options.defaultHeaders.
+    this._options = {
+      ...this._options,
+      defaultHeaders: options.defaultHeaders,
+    };
+  }
+
+  protected override prepareRequest(request: RequestInit): Promise<void> {
+    if (request.headers instanceof Headers) {
+      request.headers.set("authorization", `Bearer ${this.explicitApiKey}`);
+    }
+    return Promise.resolve();
+  }
+}
+
+function createIsolatedOpenAIClient(options: ClientOptions, apiKey: string): OpenAI {
+  const env = typeof process !== "undefined" ? process.env : undefined;
+  const previousCustomHeaders =
+    env !== undefined && Object.hasOwn(env, "OPENAI_CUSTOM_HEADERS")
+      ? env.OPENAI_CUSTOM_HEADERS
+      : undefined;
+  let masked = false;
+
+  if (env !== undefined && previousCustomHeaders !== undefined) {
+    try {
+      delete env.OPENAI_CUSTOM_HEADERS;
+      masked = true;
+    } catch {
+      // Fall through to IsolatedOpenAI's _options.defaultHeaders reset on restricted env objects.
+    }
+  }
+
+  try {
+    return new IsolatedOpenAI(options, apiKey);
+  } finally {
+    if (masked && env !== undefined) {
+      try {
+        env.OPENAI_CUSTOM_HEADERS = previousCustomHeaders;
+      } catch {
+        // Ignore restore errors on restricted env objects.
+      }
+    }
+  }
+}
+
 export class OpenAIChatTransport implements Transport {
   private readonly client: OpenAI;
   private readonly modelsById: ReadonlyMap<string, ModelDefinition>;
@@ -537,18 +589,22 @@ export class OpenAIChatTransport implements Transport {
       (options.models ?? []).map((model) => [model.id, snapshotModel(model)]),
     );
 
-    this.client = new OpenAI({
-      apiKey: options.apiKey,
-      baseURL: options.baseURL,
-      ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
-      maxRetries: 0,
-      dangerouslyAllowBrowser: false,
-      organization: null,
-      project: null,
-      adminAPIKey: null,
-      webhookSecret: null,
-      ...(Object.keys(defaultHeaders).length > 0 ? { defaultHeaders } : {}),
-    });
+    this.client = createIsolatedOpenAIClient(
+      {
+        apiKey: options.apiKey,
+        baseURL: options.baseURL,
+        ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+        maxRetries: 0,
+        dangerouslyAllowBrowser: false,
+        organization: null,
+        project: null,
+        adminAPIKey: null,
+        webhookSecret: null,
+        logLevel: "off",
+        ...(Object.keys(defaultHeaders).length > 0 ? { defaultHeaders } : {}),
+      },
+      options.apiKey,
+    );
   }
 
   private buildBaseParams(

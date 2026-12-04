@@ -83,8 +83,40 @@ async function complete(route: Route, transport: Transport): Promise<void> {
   });
 }
 
+const AMBIENT_OPENAI_ENV_KEYS = [
+  "OPENAI_API_KEY",
+  "OPENAI_ADMIN_KEY",
+  "OPENAI_BASE_URL",
+  "OPENAI_CUSTOM_HEADERS",
+  "OPENAI_LOG",
+  "OPENAI_ORG_ID",
+  "OPENAI_PROJECT_ID",
+  "OPENAI_WEBHOOK_SECRET",
+] as const;
+
+const savedAmbientOpenAIEnv = new Map<string, string | undefined>();
+
+function setAmbientOpenAIEnv(overrides: Readonly<Record<string, string>>): void {
+  for (const key of AMBIENT_OPENAI_ENV_KEYS) {
+    if (!savedAmbientOpenAIEnv.has(key)) {
+      savedAmbientOpenAIEnv.set(key, process.env[key]);
+    }
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    process.env[key] = value;
+  }
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
+  for (const [key, value] of savedAmbientOpenAIEnv) {
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
+    }
+  }
+  savedAmbientOpenAIEnv.clear();
 });
 
 describe("provider factories", () => {
@@ -342,5 +374,160 @@ describe("provider factories", () => {
     }
 
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("blocks ambient JSON OPENAI_CUSTOM_HEADERS and other OPENAI_* env vars across providers", async () => {
+    const ambientCustomHeaders = JSON.stringify({
+      "X-Ambient": "leak",
+      Authorization: "Bearer ambient-leak",
+    });
+    setAmbientOpenAIEnv({
+      OPENAI_API_KEY: "sk-ambient-openai",
+      OPENAI_ADMIN_KEY: "sk-ambient-admin",
+      OPENAI_BASE_URL: "https://ambient-openai.invalid/v1",
+      OPENAI_CUSTOM_HEADERS: ambientCustomHeaders,
+      OPENAI_LOG: "debug",
+      OPENAI_ORG_ID: "org-ambient",
+      OPENAI_PROJECT_ID: "proj-ambient",
+      OPENAI_WEBHOOK_SECRET: "whsec-ambient",
+    });
+
+    const cases: readonly {
+      config: (fetch: typeof globalThis.fetch) => ProviderConfig;
+      route: Route;
+      expectedUrl: string;
+      expectedAuth: string;
+    }[] = [
+      {
+        config: (fetch) =>
+          lmstudio({
+            defaultModel: "local-model",
+            headers: { "X-Kerf-Header": "lmstudio-ok" },
+            fetch,
+          }),
+        route: { provider: "lmstudio", model: "local-model" },
+        expectedUrl: "http://127.0.0.1:1234/v1/chat/completions",
+        expectedAuth: "Bearer local",
+      },
+      {
+        config: (fetch) =>
+          openaiCompatible({
+            defaultModel: "compatible-test",
+            baseURL: "https://compatible.invalid/v1",
+            apiKey: "compat-key",
+            headers: { "X-Kerf-Header": "compat-ok" },
+            fetch,
+          }),
+        route: { provider: "openai-compatible", model: "compatible-test" },
+        expectedUrl: "https://compatible.invalid/v1/chat/completions",
+        expectedAuth: "Bearer compat-key",
+      },
+      {
+        config: (fetch) =>
+          opencodeGo({
+            defaultModel: "deepseek-v4.1-flash",
+            apiKey: "go-key",
+            headers: { "X-Kerf-Header": "go-ok" },
+            fetch,
+          }),
+        route: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+        expectedUrl: "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        expectedAuth: "Bearer go-key",
+      },
+    ];
+
+    for (const entry of cases) {
+      const recording = createRecordingFetch([chatCompletionResponse()]);
+      const runtime = createRuntimeProvider(entry.config(recording.fetch));
+      const transport = await runtime.transportFor(entry.route);
+      await complete(entry.route, transport);
+
+      const recorded = requestAt(recording.requests, 0);
+      expect(recorded.url).toBe(entry.expectedUrl);
+      expect(recorded.headers.authorization).toBe(entry.expectedAuth);
+      expect(recorded.headers["x-ambient"]).toBeUndefined();
+      expect(recorded.headers["openai-organization"]).toBeUndefined();
+      expect(recorded.headers["openai-project"]).toBeUndefined();
+      for (const value of Object.values(recorded.headers)) {
+        expect(value).not.toContain("ambient-leak");
+        expect(value).not.toContain("sk-ambient-openai");
+      }
+      expect(recorded.headers["x-kerf-header"]).toBeDefined();
+      expect(process.env.OPENAI_CUSTOM_HEADERS).toBe(ambientCustomHeaders);
+      recording.assertExhausted();
+    }
+  });
+
+  it("blocks header-line OPENAI_CUSTOM_HEADERS from leaking or overriding auth and configured headers", async () => {
+    const ambientCustomHeaders = [
+      "X-Ambient: leak",
+      "Authorization: Bearer ambient-leak",
+      "X-Kerf-Header: ambient-override",
+    ].join("\n");
+    setAmbientOpenAIEnv({
+      OPENAI_CUSTOM_HEADERS: ambientCustomHeaders,
+      OPENAI_ORG_ID: "org-ambient",
+      OPENAI_PROJECT_ID: "proj-ambient",
+    });
+
+    const cases: readonly {
+      config: (fetch: typeof globalThis.fetch) => ProviderConfig;
+      route: Route;
+      expectedAuth: string;
+      expectedKerfHeader: string;
+    }[] = [
+      {
+        config: (fetch) =>
+          lmstudio({
+            defaultModel: "local-model",
+            headers: { "X-Kerf-Header": "lmstudio-wins" },
+            fetch,
+          }),
+        route: { provider: "lmstudio", model: "local-model" },
+        expectedAuth: "Bearer local",
+        expectedKerfHeader: "lmstudio-wins",
+      },
+      {
+        config: (fetch) =>
+          openaiCompatible({
+            defaultModel: "compatible-test",
+            baseURL: "https://compatible.invalid/v1",
+            apiKey: "compat-key",
+            headers: { "X-Kerf-Header": "compat-wins" },
+            fetch,
+          }),
+        route: { provider: "openai-compatible", model: "compatible-test" },
+        expectedAuth: "Bearer compat-key",
+        expectedKerfHeader: "compat-wins",
+      },
+      {
+        config: (fetch) =>
+          opencodeGo({
+            defaultModel: "deepseek-v4.1-flash",
+            apiKey: "go-key",
+            headers: { "X-Kerf-Header": "go-wins" },
+            fetch,
+          }),
+        route: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+        expectedAuth: "Bearer go-key",
+        expectedKerfHeader: "go-wins",
+      },
+    ];
+
+    for (const entry of cases) {
+      const recording = createRecordingFetch([chatCompletionResponse()]);
+      const runtime = createRuntimeProvider(entry.config(recording.fetch));
+      const transport = await runtime.transportFor(entry.route);
+      await complete(entry.route, transport);
+
+      const recorded = requestAt(recording.requests, 0);
+      expect(recorded.headers.authorization).toBe(entry.expectedAuth);
+      expect(recorded.headers["x-ambient"]).toBeUndefined();
+      expect(recorded.headers["x-kerf-header"]).toBe(entry.expectedKerfHeader);
+      expect(recorded.headers["openai-organization"]).toBeUndefined();
+      expect(recorded.headers["openai-project"]).toBeUndefined();
+      expect(process.env.OPENAI_CUSTOM_HEADERS).toBe(ambientCustomHeaders);
+      recording.assertExhausted();
+    }
   });
 });

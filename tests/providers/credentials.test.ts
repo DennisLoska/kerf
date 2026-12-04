@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { KerfError } from "../../src/errors.js";
 import {
@@ -388,6 +388,105 @@ describe("resolveCredential", () => {
       });
 
       expect(reads).toBe(0);
+    });
+
+    it("imports src/providers/* without reading env vars, touching the filesystem, or calling fetch", async () => {
+      const realEnv = process.env;
+      // Node's ESM loader checks WATCH_REPORT_DEPENDENCIES when evaluating fresh modules.
+      const nodeLoaderEnvKeys = new Set<string>(["WATCH_REPORT_DEPENDENCIES"]);
+      const envReads: string[] = [];
+      const fsCalls: string[] = [];
+      const fetchSpy = vi.fn(async () => {
+        throw new Error("unexpected network request during module import");
+      });
+
+      const envProbe = new Proxy(realEnv, {
+        get(target, property, receiver) {
+          if (typeof property === "string" && !nodeLoaderEnvKeys.has(property)) {
+            envReads.push(property);
+          }
+          return Reflect.get(target, property, receiver) as string | undefined;
+        },
+      });
+
+      vi.resetModules();
+
+      vi.doMock("node:fs/promises", () => ({
+        readFile: vi.fn((...args: unknown[]) => {
+          fsCalls.push(`fs/promises.readFile(${String(args[0])})`);
+          throw new Error("unexpected fs/promises.readFile during module import");
+        }),
+        stat: vi.fn((...args: unknown[]) => {
+          fsCalls.push(`fs/promises.stat(${String(args[0])})`);
+          throw new Error("unexpected fs/promises.stat during module import");
+        }),
+        access: vi.fn((...args: unknown[]) => {
+          fsCalls.push(`fs/promises.access(${String(args[0])})`);
+          throw new Error("unexpected fs/promises.access during module import");
+        }),
+        open: vi.fn((...args: unknown[]) => {
+          fsCalls.push(`fs/promises.open(${String(args[0])})`);
+          throw new Error("unexpected fs/promises.open during module import");
+        }),
+      }));
+
+      vi.doMock("node:fs", () => ({
+        readFileSync: vi.fn((...args: unknown[]) => {
+          fsCalls.push(`fs.readFileSync(${String(args[0])})`);
+          throw new Error("unexpected fs.readFileSync during module import");
+        }),
+        existsSync: vi.fn((...args: unknown[]) => {
+          fsCalls.push(`fs.existsSync(${String(args[0])})`);
+          throw new Error("unexpected fs.existsSync during module import");
+        }),
+        statSync: vi.fn((...args: unknown[]) => {
+          fsCalls.push(`fs.statSync(${String(args[0])})`);
+          throw new Error("unexpected fs.statSync during module import");
+        }),
+      }));
+
+      vi.doMock("node:os", () => ({
+        homedir: vi.fn(() => {
+          fsCalls.push("os.homedir()");
+          throw new Error("unexpected os.homedir during module import");
+        }),
+      }));
+
+      vi.stubGlobal("fetch", fetchSpy);
+      Object.defineProperty(process, "env", {
+        value: envProbe,
+        configurable: true,
+        writable: true,
+        enumerable: true,
+      });
+
+      try {
+        const providersModule = await import("../../src/providers/index.js");
+        expect(typeof providersModule.createRuntimeProvider).toBe("function");
+        expect(typeof providersModule.resolveCredential).toBe("function");
+        expect(typeof providersModule.opencodeGo).toBe("function");
+        expect(typeof providersModule.openai).toBe("function");
+        expect(typeof providersModule.anthropic).toBe("function");
+        expect(typeof providersModule.openaiCompatible).toBe("function");
+        expect(typeof providersModule.lmstudio).toBe("function");
+        expect(typeof providersModule.custom).toBe("function");
+      } finally {
+        Object.defineProperty(process, "env", {
+          value: realEnv,
+          configurable: true,
+          writable: true,
+          enumerable: true,
+        });
+        vi.unstubAllGlobals();
+        vi.doUnmock("node:fs/promises");
+        vi.doUnmock("node:fs");
+        vi.doUnmock("node:os");
+        vi.resetModules();
+      }
+
+      expect(envReads).toEqual([]);
+      expect(fsCalls).toEqual([]);
+      expect(fetchSpy).not.toHaveBeenCalled();
     });
   });
 });
