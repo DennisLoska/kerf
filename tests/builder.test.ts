@@ -4,6 +4,8 @@ import { createBuilder } from "../src/builder.js";
 import type {
   Cooldown,
   CooldownStore,
+  ModelCapabilities,
+  ModelDefinition,
   ModelMatcher,
   ProviderConfig,
   Router,
@@ -149,6 +151,78 @@ describe("createBuilder", () => {
     expect(second.timeoutMs).toBe(9_000);
     expect(second.fallback).toEqual(["openai", "anthropic"]);
     expect(second.headers).toEqual({ "x-late": "1" });
+  });
+
+  it("isolates built snapshots from post-build mutations to nested policy.retry and provider models/capabilities", () => {
+    const spy = createSpy();
+    const builder = createBuilder(spy.create);
+
+    const capabilities: ModelCapabilities = { tools: true, jsonSchema: false };
+    const modelDef: ModelDefinition = {
+      id: "gpt-6-luna",
+      name: "GPT 6 Luna",
+      capabilities,
+    };
+    const models: ModelDefinition[] = [modelDef];
+    const provider: ProviderConfig = {
+      kind: "openai",
+      defaultModel: "gpt-6-luna",
+      models,
+    };
+    const retry = { maxRetries: 2, baseDelayMs: 100, maxDelayMs: 1_000 };
+
+    builder.use(provider).policy({ retry });
+    builder.build();
+
+    // Mutate caller-owned nested objects after .build()
+    retry.maxRetries = 99;
+    retry.baseDelayMs = 9_999;
+    retry.maxDelayMs = 99_999;
+    modelDef.id = "mutated-model";
+    modelDef.name = "Mutated";
+    capabilities.tools = false;
+    capabilities.jsonSchema = true;
+    models.push({ id: "gpt-6.2-sol", capabilities: { images: true } });
+
+    // Also update builder policy and build a second snapshot
+    builder.policy({ retry: { maxRetries: 5, baseDelayMs: 50, maxDelayMs: 500 } });
+    builder.build();
+
+    expect(spy.calls).toHaveLength(2);
+    const first = spy.calls[0]!;
+    const second = spy.calls[1]!;
+
+    expect(first.policy?.retry).toEqual({
+      maxRetries: 2,
+      baseDelayMs: 100,
+      maxDelayMs: 1_000,
+    });
+    expect(first.providers[0]?.models).toEqual([
+      {
+        id: "gpt-6-luna",
+        name: "GPT 6 Luna",
+        capabilities: { tools: true, jsonSchema: false },
+      },
+    ]);
+
+    expect(second.policy?.retry).toEqual({
+      maxRetries: 5,
+      baseDelayMs: 50,
+      maxDelayMs: 500,
+    });
+    expect(second.providers[0]?.models).toEqual([
+      {
+        id: "gpt-6-luna",
+        name: "GPT 6 Luna",
+        capabilities: { tools: true, jsonSchema: false },
+      },
+    ]);
+    expect(first.policy?.retry).not.toBe(second.policy?.retry);
+    expect(first.providers[0]?.models).not.toBe(second.providers[0]?.models);
+    expect(first.providers[0]?.models?.[0]).not.toBe(second.providers[0]?.models?.[0]);
+    expect(first.providers[0]?.models?.[0]?.capabilities).not.toBe(
+      second.providers[0]?.models?.[0]?.capabilities,
+    );
   });
 
   it("preserves caller-owned object and function identities", () => {

@@ -43,6 +43,7 @@ const MONTH_INDEX: Readonly<Record<string, number>> = {
 };
 
 const URL_WITH_SCHEME_RE = /[a-zA-Z][a-zA-Z\d+.-]*:\/\/[^\s]+/g;
+const STARTS_WITH_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//;
 
 function stripUrlPartsFallback(token: string): string {
   const schemeEnd = token.indexOf("://");
@@ -51,28 +52,18 @@ function stripUrlPartsFallback(token: string): string {
   }
 
   const prefix = token.slice(0, schemeEnd + 3);
-  let rest = token.slice(schemeEnd + 3);
-  const queryOrHashIdx = rest.search(/[?#]/);
-  if (queryOrHashIdx !== -1) {
-    rest = rest.slice(0, queryOrHashIdx);
-  }
-
-  const pathIdx = rest.indexOf("/");
-  const authority = pathIdx === -1 ? rest : rest.slice(0, pathIdx);
-  const path = pathIdx === -1 ? "" : rest.slice(pathIdx);
+  const rest = token.slice(schemeEnd + 3);
+  const authorityEnd = rest.search(/[/?#\\]/);
+  const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
   const atIdx = authority.lastIndexOf("@");
   const host = atIdx === -1 ? authority : authority.slice(atIdx + 1);
-  return `${prefix}${host}${path}`;
+  return `${prefix}${host}`;
 }
 
 function sanitizeUrlToken(token: string): string {
   try {
     const parsed = new URL(token);
-    parsed.username = "";
-    parsed.password = "";
-    parsed.search = "";
-    parsed.hash = "";
-    return parsed.toString();
+    return `${parsed.protocol}//${parsed.host}`;
   } catch {
     return stripUrlPartsFallback(token);
   }
@@ -81,6 +72,10 @@ function sanitizeUrlToken(token: string): string {
 function sanitizeRouteIdentifier(value: string): string {
   if (!value.includes("://")) {
     return value;
+  }
+
+  if (STARTS_WITH_SCHEME_RE.test(value)) {
+    return sanitizeUrlToken(value);
   }
 
   return value.replace(URL_WITH_SCHEME_RE, sanitizeUrlToken);
@@ -215,16 +210,52 @@ function buildValidatedUtcTimestamp(
   return ms;
 }
 
-function resolveTwoDigitYear(twoDigitYear: number, now: number): number {
-  const currentYear = new Date(now).getUTCFullYear();
+function parseRfc850Date(
+  day: number,
+  monthName: string | undefined,
+  twoDigitYear: number,
+  hour: number,
+  minute: number,
+  second: number,
+  now: number,
+): number | undefined {
+  const monthIndex = monthName === undefined ? undefined : MONTH_INDEX[monthName];
+  if (monthIndex === undefined) {
+    return undefined;
+  }
+
+  const nowDate = new Date(now);
+  const currentYear = nowDate.getUTCFullYear();
   const century = Math.floor(currentYear / 100) * 100;
   let year = century + twoDigitYear;
-  if (year - currentYear > 50) {
+
+  const candidateMs = Date.UTC(year, monthIndex, day, hour, minute, second);
+  const fiftyYearsAheadMs = Date.UTC(
+    currentYear + 50,
+    nowDate.getUTCMonth(),
+    nowDate.getUTCDate(),
+    nowDate.getUTCHours(),
+    nowDate.getUTCMinutes(),
+    nowDate.getUTCSeconds(),
+    nowDate.getUTCMilliseconds(),
+  );
+  const fiftyYearsAgoMs = Date.UTC(
+    currentYear - 50,
+    nowDate.getUTCMonth(),
+    nowDate.getUTCDate(),
+    nowDate.getUTCHours(),
+    nowDate.getUTCMinutes(),
+    nowDate.getUTCSeconds(),
+    nowDate.getUTCMilliseconds(),
+  );
+
+  if (candidateMs > fiftyYearsAheadMs) {
     year -= 100;
-  } else if (currentYear - year >= 50) {
+  } else if (candidateMs <= fiftyYearsAgoMs) {
     year += 100;
   }
-  return year;
+
+  return buildValidatedUtcTimestamp(year, monthName, day, hour, minute, second);
 }
 
 function parseHttpDate(value: string, now: number): number | undefined {
@@ -244,14 +275,14 @@ function parseHttpDate(value: string, now: number): number | undefined {
   const rfc850Match = RFC850_DATE_RE.exec(value);
   if (rfc850Match !== null) {
     const [, day, month, twoDigitYear, hour, minute, second] = rfc850Match;
-    const year = resolveTwoDigitYear(Number(twoDigitYear), now);
-    return buildValidatedUtcTimestamp(
-      year,
-      month,
+    return parseRfc850Date(
       Number(day),
+      month,
+      Number(twoDigitYear),
       Number(hour),
       Number(minute),
       Number(second),
+      now,
     );
   }
 

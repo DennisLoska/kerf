@@ -72,14 +72,11 @@ export function matchesModel(model: string, allow?: readonly ModelMatcher[]): bo
     }
 
     if (matcher instanceof RegExp) {
-      let matched: boolean;
-      try {
-        matcher.lastIndex = 0;
-        matched = matcher.test(model);
-      } finally {
-        matcher.lastIndex = 0;
-      }
-      if (matched) {
+      const candidate =
+        matcher.global || matcher.sticky
+          ? new RegExp(matcher.source, matcher.flags.replace(/[gy]/g, ""))
+          : matcher;
+      if (candidate.test(model)) {
         return true;
       }
       continue;

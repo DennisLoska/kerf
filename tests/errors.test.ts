@@ -110,10 +110,10 @@ describe("KerfError", () => {
     expect(json).not.toHaveProperty("response");
   });
 
-  it("strips userinfo, query secrets, and fragments from credential-bearing URLs in route metadata", () => {
+  it("redacts URLs in route metadata to origin-only, stripping userinfo, path secrets, query secrets, and fragments", () => {
     const leakyRoute: Route = {
-      provider: "https://user:secret@host/v1?api_key=sk-123#frag-token",
-      model: "http://token@host",
+      provider: "https://user:secret@host/secret-path?api_key=sk-123#frag-token",
+      model: "https://host/bot123:secret/v1",
     };
 
     const error = new KerfError("auth", { route: leakyRoute, status: 401 });
@@ -121,19 +121,39 @@ describe("KerfError", () => {
     const serialized = JSON.stringify(error);
 
     expect(error.route).toEqual({
-      provider: "https://host/v1",
-      model: "http://host/",
+      provider: "https://host",
+      model: "https://host",
     });
     expect(json.route).toEqual({
-      provider: "https://host/v1",
-      model: "http://host/",
+      provider: "https://host",
+      model: "https://host",
     });
     expect(serialized).not.toContain("user:secret");
+    expect(serialized).not.toContain("secret-path");
+    expect(serialized).not.toContain("bot123:secret");
     expect(serialized).not.toContain("secret");
     expect(serialized).not.toContain("api_key");
     expect(serialized).not.toContain("sk-123");
     expect(serialized).not.toContain("frag-token");
-    expect(serialized).not.toContain("token@");
+
+    const customSchemeError = new KerfError("auth", {
+      route: {
+        provider: "http://token@host",
+        model: "custom://user:pass@host:8443/secret-path?key=1#frag",
+      },
+    });
+    expect(customSchemeError.route).toEqual({
+      provider: "http://host",
+      model: "custom://host:8443",
+    });
+    expect(customSchemeError.toJSON().route).toEqual({
+      provider: "http://host",
+      model: "custom://host:8443",
+    });
+    expect(JSON.stringify(customSchemeError)).not.toContain("token@");
+    expect(JSON.stringify(customSchemeError)).not.toContain("pass");
+    expect(JSON.stringify(customSchemeError)).not.toContain("secret-path");
+    expect(JSON.stringify(customSchemeError)).not.toContain("key=1");
   });
 
   it("strips embedded credential-bearing URLs while preserving ordinary route identifiers", () => {
@@ -142,7 +162,7 @@ describe("KerfError", () => {
       model: "opencode-go/deepseek-v4.1-flash",
     };
     const embeddedRoute: Route = {
-      provider: "proxy https://alice:s3cr3t@proxy.internal/v1?token=xyz",
+      provider: "proxy https://alice:s3cr3t@proxy.internal/bot123:secret/v1?token=xyz",
       model: "gpt-6.2-sol",
     };
 
@@ -152,11 +172,12 @@ describe("KerfError", () => {
 
     const embeddedError = new KerfError("provider_unavailable", { route: embeddedRoute });
     expect(embeddedError.route).toEqual({
-      provider: "proxy https://proxy.internal/v1",
+      provider: "proxy https://proxy.internal",
       model: "gpt-6.2-sol",
     });
     expect(JSON.stringify(embeddedError)).not.toContain("alice");
     expect(JSON.stringify(embeddedError)).not.toContain("s3cr3t");
+    expect(JSON.stringify(embeddedError)).not.toContain("bot123:secret");
     expect(JSON.stringify(embeddedError)).not.toContain("token=xyz");
   });
 });
@@ -211,8 +232,8 @@ describe("RoutesExhaustedError", () => {
     const leakyAttempts: readonly AttemptFailure[] = [
       {
         route: {
-          provider: "https://user:secret@host/v1?api_key=sk-123",
-          model: "http://token@host/models?key=xyz",
+          provider: "https://user:secret@host/secret-path?api_key=sk-123",
+          model: "http://token@host/bot123:secret/models?key=xyz",
         },
         outcome: "failed",
         code: "auth",
@@ -229,8 +250,8 @@ describe("RoutesExhaustedError", () => {
 
     const error = new RoutesExhaustedError(leakyAttempts);
     expect(error.attempts[0]?.route).toEqual({
-      provider: "https://host/v1",
-      model: "http://host/models",
+      provider: "https://host",
+      model: "http://host",
     });
     expect(error.attempts[1]?.route).toEqual({
       provider: "opencode-go",
@@ -239,6 +260,8 @@ describe("RoutesExhaustedError", () => {
 
     const attemptsJson = JSON.stringify(error.attempts);
     expect(attemptsJson).not.toContain("secret");
+    expect(attemptsJson).not.toContain("secret-path");
+    expect(attemptsJson).not.toContain("bot123");
     expect(attemptsJson).not.toContain("sk-123");
     expect(attemptsJson).not.toContain("token@");
     expect(attemptsJson).not.toContain("key=xyz");
@@ -306,5 +329,22 @@ describe("parseRetryAfter", () => {
     expect(parseRetryAfter("Friday, 04-Dec-26 12:00:00 GMT", now)).toBe(60_000);
     // 94 is >50 years in the future from 2026 (2094), so RFC 9110 resolves it to 1994 (in the past -> 0)
     expect(parseRetryAfter("Sunday, 06-Nov-94 08:49:37 GMT", now)).toBe(0);
+  });
+
+  it("compares full UTC timestamps at the RFC 850 50-year boundary", () => {
+    const now = Date.UTC(2026, 11, 4, 12, 0, 0);
+
+    // Exactly 50 years ahead (2076-12-04T12:00:00Z) is NOT more than 50 years in the future -> stays 2076 (clamped)
+    expect(parseRetryAfter("Friday, 04-Dec-76 12:00:00 GMT", now)).toBe(86_400_000);
+    // One day before the 50-year boundary -> stays 2076 (clamped)
+    expect(parseRetryAfter("Thursday, 03-Dec-76 12:00:00 GMT", now)).toBe(86_400_000);
+    // One second past the 50-year boundary (2076-12-04T12:00:01Z) -> >50 years ahead -> resolves to 1976 (past -> 0)
+    expect(parseRetryAfter("Friday, 04-Dec-76 12:00:01 GMT", now)).toBe(0);
+    // One day past the 50-year boundary in the same calendar year -> resolves to 1976 (past -> 0)
+    expect(parseRetryAfter("Saturday, 05-Dec-76 12:00:00 GMT", now)).toBe(0);
+
+    // Century rollover: 2099-12-31T23:59:00Z + 1 minute -> 2100-01-01T00:00:00Z
+    const turnOfCentury = Date.UTC(2099, 11, 31, 23, 59, 0);
+    expect(parseRetryAfter("Friday, 01-Jan-00 00:00:00 GMT", turnOfCentury)).toBe(60_000);
   });
 });

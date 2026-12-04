@@ -133,6 +133,20 @@ describe("matchesModel", () => {
     expect(matcher.lastIndex).toBe(0);
   });
 
+  it("supports frozen global and sticky regular expressions without mutating lastIndex", () => {
+    const frozenGlobal = Object.freeze(/^gpt-/g);
+    const frozenSticky = Object.freeze(/^claude-/y);
+
+    expect(matchesModel("gpt-test", [frozenGlobal])).toBe(true);
+    expect(matchesModel("gpt-test", [frozenGlobal])).toBe(true);
+    expect(matchesModel("other-test", [frozenGlobal])).toBe(false);
+    expect(frozenGlobal.lastIndex).toBe(0);
+
+    expect(matchesModel("claude-test", [frozenSticky])).toBe(true);
+    expect(matchesModel("claude-test", [frozenSticky])).toBe(true);
+    expect(frozenSticky.lastIndex).toBe(0);
+  });
+
   it("supports predicate matchers", () => {
     const predicate = (model: string): boolean => model.startsWith("custom-");
 
@@ -336,7 +350,9 @@ describe("snapshotConfig", () => {
     };
     const predicate: ModelMatcher = (model) => model.startsWith("custom-");
     const allow: ModelMatcher[] = ["custom-*", predicate];
-    const models: ModelDefinition[] = [{ id: "custom-1", capabilities: { tools: true } }];
+    const capabilities = { tools: true, jsonSchema: false };
+    const modelDef: ModelDefinition = { id: "custom-1", name: "Custom 1", capabilities };
+    const models: ModelDefinition[] = [modelDef];
     const retry = { maxRetries: 2, baseDelayMs: 10, maxDelayMs: 100 };
     const headers: Record<string, string> = { "x-trace": "trace-1" };
     const fallback: string[] = ["custom"];
@@ -366,6 +382,9 @@ describe("snapshotConfig", () => {
     providers.push({ kind: "openai", defaultModel: "gpt-6-luna" });
     fallback.push("openai");
     allow.push("gpt-6*");
+    modelDef.name = "Mutated";
+    capabilities.tools = false;
+    capabilities.jsonSchema = true;
     models.push({ id: "custom-2" });
     retry.maxRetries = 99;
     headers["x-trace"] = "mutated";
@@ -378,7 +397,9 @@ describe("snapshotConfig", () => {
     const provider = snapshot.providers[0] as Extract<ProviderConfig, { kind: "custom" }>;
     expect(provider.allow).toEqual(["custom-*", predicate]);
     expect(provider.allow?.[1]).toBe(predicate);
-    expect(provider.models).toEqual([{ id: "custom-1", capabilities: { tools: true } }]);
+    expect(provider.models).toEqual([
+      { id: "custom-1", name: "Custom 1", capabilities: { tools: true, jsonSchema: false } },
+    ]);
     expect(provider.fetch).toBe(fetchFn);
     expect(provider.transport).toBe(testTransport);
     expect(snapshot.cooldowns).toBe(store);
