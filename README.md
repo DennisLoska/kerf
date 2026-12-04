@@ -200,8 +200,8 @@ OpenCode Go [requires a stable session ID](https://opencode.ai/docs/console/harn
 
 | Go response | `KerfError.code` | Default policy effect |
 | --- | --- | --- |
-| HTTP `400` with exact structured `MissingSessionID` as `type` or `code` (top-level, or nested in the documented `{ "type": "error", "error": { ... } }` envelope) | `configuration` (route-local, `status: 400`) | Terminal; falls back only if you opt in with `fallbackOn: [..., "configuration"]` |
-| The same exact identifier in a pre-output stream error event | `configuration` | As above; never replays a stream after caller-visible output |
+| HTTP `400` with exact structured `MissingSessionID` as `type` or `code` (top-level, including beside nested error details, or nested in the documented `{ "type": "error", "error": { ... } }` envelope) | `configuration` (route-local, `status: 400`) | Terminal; falls back only if you opt in with `fallbackOn: [..., "configuration"]` |
+| The same exact identifier in a pre-output stream error event (for Chat, the first event the OpenAI SDK throws on: `event: error` or a payload with an `error` field) | `configuration` | As above; never replays a stream after caller-visible output |
 | HTTP `429` (e.g. `GoUsageLimitError`) | `rate_limited` with bounded `Retry-After` | Fallback + Cooldown (unchanged) |
 | Any other 4xx/5xx, near-miss identifiers (case or whitespace variants, `name`, message text) | Generic HTTP mapping (see audit below) | Unchanged |
 
@@ -226,6 +226,19 @@ Audit of every registered Provider kind, Protocol, and request path (`complete`,
 | `custom` | Caller `Transport` (interface unchanged) | Owned by the transport; always considered configured | none — Kerf never adds headers or sessions | — |
 
 **Generic error normalization** (both Protocols, all kinds, unchanged by this audit): abort → `aborted`; network failure → `provider_unavailable`; `408` → `timeout`; `429` → `rate_limited` (+ bounded `Retry-After`); `5xx` including `529` → `provider_unavailable`; `401`/`403` → `auth` (documented policy codes → `policy`); `400`/`422` → `invalid_request`, except documented policy codes → `policy` and unsupported-parameter codes → `unsupported_capability`; other `4xx` → `invalid_request`. Anthropic-format stream `error` events map `rate_limit_error` → `rate_limited`, `overloaded_error`/`api_error` → `provider_unavailable`, `timeout_error` → `timeout`, `authentication_error`/`permission_error` → `auth`, `invalid_request_error`/`not_found_error`/`request_too_large` → `invalid_request`, documented policy types → `policy`; unknown → `internal`. A `custom` transport's thrown `KerfError` keeps its code; any other thrown value becomes `internal`. Errors carry only `code`, `route`, `status`, and `retryAfterMs` — never raw provider bodies or credentials.
+
+**Discovery, status probe, and structured output contracts** (pinned by recorded fixtures; no live queries):
+
+| Provider | `listModels({ refresh: true })` request → response | `status({ probe: true })` | `completeObject` request → response |
+| --- | --- | --- | --- |
+| `openai`, `openaiCompatible`, `lmstudio` | `GET {baseURL}/models` via the OpenAI SDK (`maxRetries: 0`); reads the **first page only** of `data[]`, keeps entries with a non-empty string `id`, `protocol: "openai-chat"`; `name`/`capabilities` come only from your declared `models` | Same `GET /models`; any `2xx` → `ready`, any error → `unreachable` | `json_schema` → `response_format: { type: "json_schema", json_schema: { name, schema } }`; `json_object` → `response_format: { type: "json_object" }` plus an appended user instruction containing the schema; `prompt` → instruction only. The assistant `content` text is JSON-extracted and passed to your `schema.validate` |
+| `anthropic` | `GET {baseURL}/models` with `x-api-key` and `anthropic-version`, redirects rejected; reads the **first page only** (no `limit`/`after_id`, so Anthropic's default page size applies); `display_name` → `name` unless declared; `protocol: "anthropic-messages"` | Same `GET /models`; non-redirect `2xx` → `ready`, otherwise `unreachable` (body discarded) | Messages has no `response_format`: `json_schema` and `json_object` fail locally with `unsupported_capability` **before any request** and are memoized, so only `prompt` mode (appended instruction) is sent. Text content blocks are JSON-extracted and validated |
+| `opencodeGo` | Uses the Protocol of the registration's `defaultModel`: `…/go/openai/v1/models` (Chat rules above) or `…/go/anthropic/v1/models` (Messages rules above); register a second Go provider to discover the other endpoint. Requests carry the Router session and `user-agent` | As discovery, on the `defaultModel` Protocol | Per requested model's Protocol (Chat or Messages rules above); requests carry the Router session and `user-agent` |
+| `custom` | `transport.listModels?.({ signal })`, else none | `transport.probe?.({ signal })`, else `unknown` | `responseFormat` is passed to your transport; throw `unsupported_capability` to advance modes |
+
+Limits common to all kinds: `listModels()` and `status()` without `refresh`/`probe` make no requests; a refresh failure (including auth, quota, or Go `MissingSessionID`) leaves that provider's catalog at its declared models and never throws per provider; a probe failure reports `unreachable`; both respect `timeoutMs`/`signal`. Discovery and probes never consume Retry, Fallback, or Cooldown. `completeObject` validation failures map to `invalid_output`; mode-skip memoization is per `(provider, model)` and per Router.
+
+**OpenCode Go envelope detection on Chat:** the OpenAI SDK keeps only `body.error` when an error body has one, discarding outer fields. For the actual `opencode-go` kind only, Kerf inspects HTTP `400` bodies (via a clone) and event-stream bytes (pass-through, unmodified) at its own `fetch` boundary for the exact identifier and marks that response; nothing is logged, stored, or rewritten. Messages parses error bodies itself and needs no boundary inspection.
 
 **Session lifetime & overrides:** only OpenCode Go uses sessions; see [Sessions & Client Identification](#sessions--client-identification).
 

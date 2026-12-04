@@ -51,6 +51,10 @@ import type {
 import { chatCapabilities } from "./capabilities.js";
 import { classifyHttpFailure } from "./http-errors.js";
 import type { TransportProviderKind } from "./http-errors.js";
+import {
+  hasOpenCodeGoMissingSessionEnvelope,
+  withOpenCodeGoEnvelopeInspection,
+} from "./opencode-go-envelope.js";
 
 export interface OpenAIChatTransportOptions {
   apiKey: string;
@@ -481,6 +485,8 @@ function isPromptCacheKeyRejection(error: unknown, signal: AbortSignal): boolean
   return classified.code === "unsupported_capability";
 }
 
+const OPENCODE_GO_MISSING_SESSION_PAYLOAD = Object.freeze({ type: "MissingSessionID" });
+
 function mapTransportError(
   error: unknown,
   route: Route | undefined,
@@ -524,6 +530,10 @@ function mapTransportError(
     const providerCode = extractApiErrorCode(error);
     const parameter = extractApiErrorParam(error);
     const retryAfter = error.headers?.get("retry-after") ?? undefined;
+    // The SDK drops outer envelope fields beside a nested `error`; the Go fetch
+    // boundary marks responses whose envelope carried the exact identifier.
+    const envelopeMissingSession =
+      providerKind === "opencode-go" && hasOpenCodeGoMissingSessionEnvelope(error.headers);
     return classifyHttpFailure({
       route,
       status,
@@ -534,7 +544,7 @@ function mapTransportError(
       ...(providerKind !== undefined ? { providerKind } : {}),
       // The SDK stores the structured error object (or the whole body when it
       // has no `error` field); status is absent only for in-stream error events.
-      errorPayload: error.error,
+      errorPayload: envelopeMissingSession ? OPENCODE_GO_MISSING_SESSION_PAYLOAD : error.error,
       streamEvent: status === undefined,
     });
   }
@@ -613,7 +623,11 @@ export class OpenAIChatTransport implements Transport {
       {
         apiKey: options.apiKey,
         baseURL: options.baseURL,
-        ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+        ...(options.providerKind === "opencode-go"
+          ? { fetch: withOpenCodeGoEnvelopeInspection(options.fetch) }
+          : options.fetch !== undefined
+            ? { fetch: options.fetch }
+            : {}),
         maxRetries: 0,
         dangerouslyAllowBrowser: false,
         organization: null,

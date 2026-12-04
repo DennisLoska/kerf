@@ -406,3 +406,270 @@ describe("OpenCode Go Router-lifetime default session", () => {
     expect(second.requests[0]?.headers["x-opencode-session"]).toBe("configured");
   });
 });
+
+describe("OpenCode Go MissingSessionID outer envelope beside nested error details", () => {
+  const MESSAGES_MODEL = "claude-haiku-5-5";
+  const SECRET = "synthetic-secret-key";
+  const RAW = "raw-envelope-detail-should-not-leak";
+  // The OpenAI SDK keeps only `body.error` when it is present, discarding the
+  // outer identifier; Kerf must still see the exact top-level type/code.
+  const envelopes = [
+    ["top-level type + nested error object", { type: "MissingSessionID", error: { message: RAW } }],
+    ["top-level code + nested error object", { code: "MissingSessionID", error: { type: "error", message: RAW } }],
+    ["top-level type + string error detail", { type: "MissingSessionID", error: RAW }],
+  ] as const;
+
+  function goRouter(model: string, fetch: typeof globalThis.fetch, events: unknown[] = []) {
+    return createRouter({
+      providers: [opencodeGo({ apiKey: SECRET, defaultModel: model, fetch })],
+      hooks: { onEvent: (event) => events.push(event) },
+    });
+  }
+
+  async function failure(run: () => Promise<unknown>): Promise<Record<string, unknown>> {
+    try {
+      await run();
+    } catch (error) {
+      return error as Record<string, unknown>;
+    }
+    throw new Error("expected failure");
+  }
+
+  function expectRedacted(error: unknown, events: unknown[]): void {
+    const serialized = JSON.stringify({ error, message: (error as Error).message, events });
+    expect(serialized).not.toContain(RAW);
+    expect(serialized).not.toContain(SECRET);
+  }
+
+  function chunkedSseFetch(parts: readonly string[]): typeof globalThis.fetch {
+    return () => {
+      const encoder = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const part of parts) controller.enqueue(encoder.encode(part));
+          controller.close();
+        },
+      });
+      return Promise.resolve(new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }));
+    };
+  }
+
+  for (const [protocol, model] of [["openai-chat", CHAT_MODEL], ["anthropic-messages", MESSAGES_MODEL]] as const) {
+    for (const [shape, body] of envelopes) {
+      it(`maps HTTP 400 ${shape} over ${protocol} complete and stream to configuration without leaking`, async () => {
+        const complete = createRecordingFetch([{ json: body, status: 400 }]);
+        const completeEvents: unknown[] = [];
+        const completeError = await failure(() => goRouter(model, complete.fetch, completeEvents).complete(REQUEST));
+        expect(completeError).toMatchObject({ code: "configuration", status: 400, route: { provider: "opencode-go", model } });
+        expectRedacted(completeError, completeEvents);
+
+        const stream = createRecordingFetch([{ json: body, status: 400 }]);
+        const streamEvents: unknown[] = [];
+        const streamError = await failure(() => collect(goRouter(model, stream.fetch, streamEvents).stream(REQUEST)));
+        expect(streamError).toMatchObject({ code: "configuration", status: 400 });
+        expectRedacted(streamError, streamEvents);
+      });
+    }
+
+    it(`keeps near-miss outer envelopes over ${protocol} on generic invalid_request`, async () => {
+      for (const body of [
+        { type: "missingsessionid", error: { message: "x" } },
+        { type: "MissingSessionId", error: { message: "x" } },
+        { code: " MissingSessionID ", error: { message: "x" } },
+        { message: "MissingSessionID", error: { message: "x" } },
+        { name: "MissingSessionID", error: { message: "x" } },
+        { error: { message: "MissingSessionID" }, detail: "MissingSessionID" },
+      ]) {
+        const fetch = createRecordingFetch([{ json: body, status: 400 }]);
+        await expect(goRouter(model, fetch.fetch).complete(REQUEST)).rejects.toMatchObject({ code: "invalid_request" });
+      }
+    });
+
+    it(`keeps generic status semantics for an exact outer envelope on non-400 statuses over ${protocol}`, async () => {
+      for (const [status, code] of [[422, "invalid_request"], [401, "auth"], [429, "rate_limited"], [503, "provider_unavailable"]] as const) {
+        const fetch = createRecordingFetch([{ json: envelopes[0][1], status }]);
+        const router = createRouter({
+          providers: [opencodeGo({ apiKey: SECRET, defaultModel: model, fetch: fetch.fetch })],
+          policy: { fallbackOn: [], cooldownOn: [], retry: { maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0 } },
+        });
+        await expect(router.complete(REQUEST)).rejects.toMatchObject({ code, status });
+      }
+    });
+  }
+
+  for (const [label, frame] of [
+    ["data chunk", sseData(envelopes[0][1])],
+    ["event: error", `event: error\n${sseData(envelopes[1][1])}`],
+  ] as const) {
+    it(`maps a pre-output Chat SSE outer-envelope ${label} to configuration without leaking`, async () => {
+      const fetch = createRecordingFetch([{ sse: [frame] }]);
+      const events: unknown[] = [];
+      const error = await failure(() => collect(goRouter(CHAT_MODEL, fetch.fetch, events).stream(REQUEST)));
+      expect(error).toMatchObject({ code: "configuration" });
+      expectRedacted(error, events);
+    });
+  }
+
+  it("maps a pre-output Messages SSE outer-envelope error event to configuration", async () => {
+    const fetch = createRecordingFetch([{ sse: [`event: error\n${sseData({ type: "MissingSessionID", error: { type: "api_error", message: RAW } })}`] }]);
+    const events: unknown[] = [];
+    const error = await failure(() => collect(goRouter(MESSAGES_MODEL, fetch.fetch, events).stream(REQUEST)));
+    expect(error).toMatchObject({ code: "configuration" });
+    expectRedacted(error, events);
+  });
+
+  it("recognizes a Chat SSE outer envelope split across arbitrary byte chunks", async () => {
+    const fetch = chunkedSseFetch(["da", "ta: {\"type\":\"Missing", "SessionID\",\"error\":{\"message\":\"", RAW, "\"}}\r", "\n\r\n"]);
+    const events: unknown[] = [];
+    const error = await failure(() => collect(goRouter(CHAT_MODEL, fetch, events).stream(REQUEST)));
+    expect(error).toMatchObject({ code: "configuration" });
+    expectRedacted(error, events);
+  });
+
+  it("ignores SSE comments, ids and empty frames while scanning, including an unterminated final event", async () => {
+    const envelope = JSON.stringify(envelopes[0][1]);
+    for (const parts of [
+      [": keepalive\n", "\n", "id: 1\nretry: 10\n", `event: message\ndata: ${envelope}\n\n`],
+      [`data: ${envelope}`],
+      [`data: ${envelope}\r`],
+    ]) {
+      const error = await failure(() => collect(goRouter(CHAT_MODEL, chunkedSseFetch(parts)).stream(REQUEST)));
+      expect(error).toMatchObject({ code: "configuration" });
+    }
+  });
+
+  it("stops scanning at malformed JSON or [DONE] and keeps generic mapping", async () => {
+    const malformed = chunkedSseFetch(["data: {\"type\":\"MissingSessionID\",\"error\":\n\n"]);
+    await expect(collect(goRouter(CHAT_MODEL, malformed).stream(REQUEST))).rejects.toMatchObject({ code: "internal" });
+    const afterDone = chunkedSseFetch([
+      sseData({ id: "c", object: "chat.completion.chunk", created: 1, model: CHAT_MODEL, choices: [{ index: 0, delta: { role: "assistant", content: "x" }, finish_reason: "stop" }] }),
+      sseData("[DONE]"),
+      sseData(envelopes[0][1]),
+    ]);
+    const events = await collect(goRouter(CHAT_MODEL, afterDone).stream(REQUEST));
+    expect(events.at(-1)?.type).toBe("finish");
+  });
+
+  it("classifies only the first SDK-thrown Chat SSE error event", async () => {
+    const fetch = createRecordingFetch([{ sse: [
+      sseData({ error: { type: "server_error", message: "x" } }),
+      sseData(envelopes[0][1]),
+    ] }]);
+    await expect(collect(goRouter(CHAT_MODEL, fetch.fetch).stream(REQUEST))).rejects.toMatchObject({ code: "internal" });
+  });
+
+  it("passes Chat SSE content mentioning error through unchanged", async () => {
+    const delta = (content: string) => sseData({ id: "c", object: "chat.completion.chunk", created: 1, model: CHAT_MODEL, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] });
+    const fetch = chunkedSseFetch([
+      delta("\"error\": MissingSessionID"),
+      delta(" done").slice(0, 7), delta(" done").slice(7),
+      sseData({ id: "c", object: "chat.completion.chunk", created: 1, model: CHAT_MODEL, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+      sseData("[DONE]"),
+    ]);
+    const events = await collect(goRouter(CHAT_MODEL, fetch).stream(REQUEST));
+    const text = events.filter((event) => event.type === "text-delta").map((event) => (event as { text?: string }).text).join("");
+    expect(text).toBe("\"error\": MissingSessionID done");
+  });
+
+  it("never replays caller-visible output after an in-stream outer-envelope event", async () => {
+    const chunk = sseData({ id: "c", object: "chat.completion.chunk", created: 1, model: CHAT_MODEL, choices: [{ index: 0, delta: { role: "assistant", content: "partial" }, finish_reason: null }] });
+    const fetch = createRecordingFetch([{ sse: [chunk, sseData(envelopes[0][1])] }]);
+    const backup = fakeTransport({ streamScripts: [[{ type: "start" }, { type: "text-delta", text: "must not run" }, { type: "finish" }]] });
+    const router = createRouter({ providers: [opencodeGo({ apiKey: SECRET, defaultModel: CHAT_MODEL, fetch: fetch.fetch }), customTransport("backup", backup)], policy: { fallbackOn: ["configuration"] } });
+    const seen: { type: string }[] = [];
+    await expect((async () => { for await (const event of router.stream(REQUEST)) seen.push(event); })()).rejects.toMatchObject({ code: "configuration" });
+    expect(seen.some((event) => event.type === "text-delta")).toBe(true);
+    expect(backup.streamRequests).toHaveLength(0);
+  });
+
+  it("does not apply outer-envelope classification to other kinds with Go-like ids or URLs", async () => {
+    const { openai, openaiCompatible } = await import("../../src/index.js");
+    for (const provider of [
+      openai({ apiKey: SECRET, defaultModel: "m", fetch: createRecordingFetch([{ json: envelopes[0][1], status: 400 }]).fetch }),
+      openaiCompatible({ id: "opencode-go", apiKey: SECRET, baseURL: "https://opencode.ai/inference/go/openai/v1", defaultModel: "m", fetch: createRecordingFetch([{ json: envelopes[1][1], status: 400 }]).fetch }),
+    ]) {
+      await expect(createRouter({ providers: [provider] }).complete(REQUEST)).rejects.toMatchObject({ code: "invalid_request" });
+    }
+    const compat = openaiCompatible({ id: "opencode-go", apiKey: SECRET, baseURL: "https://opencode.ai/inference/go/openai/v1", defaultModel: "m", fetch: createRecordingFetch([{ sse: [sseData(envelopes[0][1])] }]).fetch });
+    await expect(collect(createRouter({ providers: [compat] }).stream(REQUEST))).rejects.toMatchObject({ code: "internal" });
+  });
+});
+
+describe("OpenCode Go Router-lifetime session across every request path", () => {
+  const MESSAGES_MODEL = "claude-haiku-5-5";
+  const messagesBody = (text: string) => ({
+    id: "msg_test", type: "message", role: "assistant", model: MESSAGES_MODEL,
+    content: [{ type: "text", text }], stop_reason: "end_turn", stop_sequence: null,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
+  const chatBody = (content: string) => ({
+    ...CHAT_RESPONSE,
+    choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+  });
+  const answer = {
+    name: "answer",
+    jsonSchema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] },
+    validate: (value: unknown) => value as { answer: string },
+  };
+  // Identical discovery bodies, so concurrent catalog/status order cannot matter.
+  const MODELS = { data: [{ id: CHAT_MODEL, display_name: "chat" }, { id: MESSAGES_MODEL, display_name: "messages" }] };
+
+  it("keeps one session and Kerf user-agent over both Protocols, completeObject, refreshed Catalog and status probes", async () => {
+    const fetch = createRecordingFetch([
+      { json: CHAT_RESPONSE },
+      { json: messagesBody("ok") },
+      { sse: [
+        sseData({ id: "c", object: "chat.completion.chunk", created: 1, model: CHAT_MODEL, choices: [{ index: 0, delta: { role: "assistant", content: "x" }, finish_reason: null }] }),
+        sseData({ id: "c", object: "chat.completion.chunk", created: 1, model: CHAT_MODEL, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+        sseData("[DONE]"),
+      ] },
+      { json: chatBody("{\"answer\":\"chat\"}") },
+      { json: messagesBody("{\"answer\":\"messages\"}") },
+      { json: MODELS },
+      { json: MODELS },
+      { json: MODELS },
+      { json: MODELS },
+    ]);
+    const models = [{ id: CHAT_MODEL }, { id: MESSAGES_MODEL }];
+    const router = createRouter({
+      providers: [
+        opencodeGo({ apiKey: "synthetic", defaultModel: CHAT_MODEL, models, fetch: fetch.fetch }),
+        opencodeGo({ id: "go-messages", apiKey: "synthetic", defaultModel: MESSAGES_MODEL, models, fetch: fetch.fetch }),
+      ],
+    });
+
+    await router.complete({ ...REQUEST, provider: "opencode-go", model: CHAT_MODEL });
+    await router.complete({ ...REQUEST, provider: "opencode-go", model: MESSAGES_MODEL });
+    await collect(router.stream({ ...REQUEST, provider: "opencode-go", model: CHAT_MODEL }));
+    const chatObject = await router.completeObject({ ...REQUEST, provider: "opencode-go", model: CHAT_MODEL, schema: answer });
+    const messagesObject = await router.completeObject({ ...REQUEST, provider: "opencode-go", model: MESSAGES_MODEL, schema: answer });
+    expect(chatObject.value).toEqual({ answer: "chat" });
+    expect(messagesObject.value).toEqual({ answer: "messages" });
+    const catalog = await router.listModels({ refresh: true });
+    const status = await router.status({ probe: true });
+    expect(catalog.models.length).toBeGreaterThan(0);
+    expect(status.providers.map((entry) => entry.health)).toEqual(["ready", "ready"]);
+    fetch.assertExhausted();
+
+    const paths = fetch.requests.map((request) => new URL(request.url).pathname);
+    expect(paths.slice(0, 5)).toEqual([
+      "/inference/go/openai/v1/chat/completions",
+      "/inference/go/anthropic/v1/messages",
+      "/inference/go/openai/v1/chat/completions",
+      "/inference/go/openai/v1/chat/completions",
+      "/inference/go/anthropic/v1/messages",
+    ]);
+    expect([...paths.slice(5)].sort()).toEqual([
+      "/inference/go/anthropic/v1/models",
+      "/inference/go/anthropic/v1/models",
+      "/inference/go/openai/v1/models",
+      "/inference/go/openai/v1/models",
+    ]);
+    const sessions = fetch.requests.map((request) => request.headers["x-opencode-session"]);
+    expect(sessions).toHaveLength(9);
+    expect(sessions[0]).toEqual(expect.any(String));
+    expect(sessions[0]).not.toHaveLength(0);
+    expect(new Set(sessions)).toEqual(new Set([sessions[0]]));
+    expect(fetch.requests.map((request) => request.headers["user-agent"])).toEqual(Array(9).fill(expect.stringMatching(/^Kerf\//)));
+  });
+});
