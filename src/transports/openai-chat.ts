@@ -334,18 +334,99 @@ function readStringProperty(value: unknown, key: string): string | undefined {
   return typeof candidate === "string" ? candidate : undefined;
 }
 
-function extractApiErrorParam(error: APIError): string | undefined {
-  if (typeof error.param === "string" && error.param.length > 0) {
-    return error.param;
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
   }
-  return readStringProperty(error.error, "param");
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function extractApiErrorParam(error: APIError): string | undefined {
+  return nonEmptyString(error.param) ?? nonEmptyString(readStringProperty(error.error, "param"));
 }
 
 function extractApiErrorCode(error: APIError): string | undefined {
-  if (typeof error.code === "string" && error.code.length > 0) {
-    return error.code;
+  return (
+    nonEmptyString(error.code) ??
+    nonEmptyString(readStringProperty(error.error, "code")) ??
+    nonEmptyString(error.type) ??
+    nonEmptyString(readStringProperty(error.error, "type"))
+  );
+}
+
+const NETWORK_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "ETIMEDOUT",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "EHOSTDOWN",
+  "ESOCKETTIMEDOUT",
+  "ERR_SOCKET_CLOSED",
+  "ERR_STREAM_PREMATURE_CLOSE",
+]);
+
+const FETCH_NETWORK_ERROR_MESSAGES = new Set([
+  "fetch failed",
+  "failed to fetch",
+  "load failed",
+  "networkerror when attempting to fetch resource.",
+  "network request failed",
+]);
+
+function isNetworkErrorCode(code: unknown): boolean {
+  if (typeof code !== "string") {
+    return false;
   }
-  return readStringProperty(error.error, "code");
+  const normalized = code.trim().toUpperCase();
+  return NETWORK_ERROR_CODES.has(normalized) || normalized.startsWith("UND_ERR_");
+}
+
+function isConfirmedNetworkError(error: unknown): boolean {
+  const queue: unknown[] = [error];
+  const visited = new Set<unknown>();
+
+  while (queue.length > 0 && visited.size < 16) {
+    const current = queue.shift();
+    if (typeof current !== "object" || current === null || visited.has(current)) {
+      continue;
+    }
+    visited.add(current);
+
+    if (current instanceof APIConnectionError) {
+      return true;
+    }
+
+    const record = current as { code?: unknown; cause?: unknown; errors?: unknown };
+    if (isNetworkErrorCode(record.code)) {
+      return true;
+    }
+
+    if (
+      current instanceof TypeError &&
+      FETCH_NETWORK_ERROR_MESSAGES.has(current.message.trim().toLowerCase())
+    ) {
+      return true;
+    }
+
+    if (record.cause !== undefined) {
+      queue.push(record.cause);
+    }
+
+    if (Array.isArray(record.errors)) {
+      for (const nested of record.errors) {
+        queue.push(nested);
+      }
+    }
+  }
+
+  return false;
 }
 
 function isAbortLikeError(error: unknown): boolean {
@@ -421,7 +502,11 @@ function mapTransportError(
     });
   }
 
-  return classifyHttpFailure({ route, networkFailure: true, signal });
+  if (isConfirmedNetworkError(error)) {
+    return classifyHttpFailure({ route, networkFailure: true, signal });
+  }
+
+  return new KerfError("internal", route !== undefined ? { route } : undefined);
 }
 
 export class OpenAIChatTransport implements Transport {

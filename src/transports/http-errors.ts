@@ -22,6 +22,9 @@ const POLICY_CODES = new Set([
 const UNSUPPORTED_CAPABILITY_CODES = new Set([
   "unsupported_parameter",
   "unsupported_value",
+  "unknown_parameter",
+  "unsupported_feature",
+  "feature_not_supported",
 ]);
 
 const UNSUPPORTED_CAPABILITY_PARAMETERS = new Set([
@@ -88,10 +91,14 @@ export function classifyHttpFailure(input: ClassifyHttpFailureInput): KerfError 
       return new KerfError("policy", errorOptions(route, status));
     }
 
-    if (
-      (providerCode !== undefined && UNSUPPORTED_CAPABILITY_CODES.has(providerCode)) ||
-      (parameter !== undefined && UNSUPPORTED_CAPABILITY_PARAMETERS.has(parameter))
-    ) {
+    if (providerCode !== undefined) {
+      if (UNSUPPORTED_CAPABILITY_CODES.has(providerCode)) {
+        return new KerfError("unsupported_capability", errorOptions(route, status));
+      }
+      return new KerfError("invalid_request", errorOptions(route, status));
+    }
+
+    if (parameter !== undefined && UNSUPPORTED_CAPABILITY_PARAMETERS.has(parameter)) {
       return new KerfError("unsupported_capability", errorOptions(route, status));
     }
 

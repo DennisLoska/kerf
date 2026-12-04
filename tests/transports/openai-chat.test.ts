@@ -743,4 +743,150 @@ describe("OpenAIChatTransport retry policy", () => {
     expect((error as KerfError).retryAfterMs).toBe(5_000);
     expect(recording.requests).toHaveLength(1);
   });
+
+  it("classifies invalid_value on prompt_cache_key as invalid_request without retrying", async () => {
+    const { transport, recording } = setup([
+      {
+        status: 400,
+        json: {
+          error: {
+            message: "Invalid prompt_cache_key",
+            type: "invalid_request_error",
+            param: "prompt_cache_key",
+            code: "invalid_value",
+          },
+        },
+      },
+    ]);
+
+    const error = await transport
+      .complete(
+        requestFor({
+          messages: [{ role: "user", content: "hi" }],
+          promptCacheKey: "bad-key",
+        }),
+      )
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("invalid_request");
+    expect(recording.requests).toHaveLength(1);
+  });
+
+  it("classifies invalid_request_error on response_format without unsupported code as invalid_request", async () => {
+    const { transport, recording } = setup([
+      {
+        status: 400,
+        json: {
+          error: {
+            message: "Invalid schema in response_format",
+            type: "invalid_request_error",
+            param: "response_format",
+          },
+        },
+      },
+    ]);
+
+    const error = await transport
+      .complete(
+        requestFor({
+          messages: [{ role: "user", content: "hi" }],
+          responseFormat: { type: "json_object" },
+        }),
+      )
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("invalid_request");
+    expect(recording.requests).toHaveLength(1);
+  });
+
+  it("classifies malformed JSON completion responses as internal rather than provider_unavailable", async () => {
+    const { transport, recording } = setup([
+      {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        text: "{not-json",
+      },
+    ]);
+
+    const error = await transport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("internal");
+    expect((error as KerfError).code).not.toBe("provider_unavailable");
+    expect((error as KerfError).route).toEqual(route);
+    expect(recording.requests).toHaveLength(1);
+  });
+
+  it("classifies malformed SSE JSON and unexpected stream errors as internal rather than provider_unavailable", async () => {
+    const malformedSse = setup([{ sse: ["data: {not-json\n\n"] }]);
+
+    const sseError = await collect(
+      malformedSse.transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    ).catch((caught: unknown) => caught);
+
+    expect(sseError).toBeInstanceOf(KerfError);
+    expect((sseError as KerfError).code).toBe("internal");
+    expect((sseError as KerfError).code).not.toBe("provider_unavailable");
+    expect((sseError as KerfError).route).toEqual(route);
+
+    const malformedChunk = setup([
+      sseResponse({
+        id: "chatcmpl-stream",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "gpt-4.1",
+        choices: null,
+      }),
+    ]);
+
+    const chunkError = await collect(
+      malformedChunk.transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    ).catch((caught: unknown) => caught);
+
+    expect(chunkError).toBeInstanceOf(KerfError);
+    expect((chunkError as KerfError).code).toBe("internal");
+    expect((chunkError as KerfError).code).not.toBe("provider_unavailable");
+    expect((chunkError as KerfError).route).toEqual(route);
+  });
+
+  it("classifies confirmed network errors and mid-stream socket disconnects as provider_unavailable", async () => {
+    const { transport } = setup([{ networkError: "fetch failed" }]);
+
+    const connectionError = await transport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(connectionError).toBeInstanceOf(KerfError);
+    expect((connectionError as KerfError).code).toBe("provider_unavailable");
+
+    const streamDisconnectTransport = new OpenAIChatTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              const cause = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+              controller.error(new TypeError("terminated", { cause }));
+            },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          },
+        ),
+    });
+
+    const streamError = await collect(
+      streamDisconnectTransport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    ).catch((caught: unknown) => caught);
+
+    expect(streamError).toBeInstanceOf(KerfError);
+    expect((streamError as KerfError).code).toBe("provider_unavailable");
+    expect((streamError as KerfError).route).toEqual(route);
+  });
 });

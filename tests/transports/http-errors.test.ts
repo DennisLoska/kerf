@@ -99,4 +99,46 @@ describe("classifyHttpFailure", () => {
       expect(error.code).not.toBe("unsupported_capability");
     },
   );
+
+  const additionalUnsupportedCodes: readonly {
+    status: number;
+    parameter?: string;
+    providerCode: string;
+  }[] = [
+    { status: 400, providerCode: "unknown_parameter" },
+    { status: 400, providerCode: "unsupported_feature" },
+    { status: 422, providerCode: "feature_not_supported" },
+  ];
+
+  it.each(additionalUnsupportedCodes)(
+    "classifies explicit unsupported provider code %j as unsupported_capability",
+    (input) => {
+      expect(classifyHttpFailure({ route, ...input }).code).toBe("unsupported_capability");
+    },
+  );
+
+  const capabilityParamValidationCases: readonly {
+    status: number;
+    parameter: string;
+    providerCode: string;
+  }[] = [
+    { status: 400, parameter: "prompt_cache_key", providerCode: "invalid_value" },
+    { status: 400, parameter: "response_format", providerCode: "invalid_value" },
+    { status: 422, parameter: "prompt_cache_key", providerCode: "invalid_value" },
+    { status: 422, parameter: "response_format", providerCode: "invalid_value" },
+    { status: 400, parameter: "prompt_cache_key", providerCode: "invalid_request_error" },
+    { status: 400, parameter: "response_format", providerCode: "invalid_request_error" },
+    { status: 400, parameter: "prompt_cache_key", providerCode: "invalid_type" },
+    { status: 400, parameter: "response_format", providerCode: "invalid_type" },
+  ];
+
+  it.each(capabilityParamValidationCases)(
+    "classifies validation failures on capability parameters as invalid_request %j",
+    (input) => {
+      const error = classifyHttpFailure({ route, ...input });
+
+      expect(error.code).toBe("invalid_request");
+      expect(error.code).not.toBe("unsupported_capability");
+    },
+  );
 });
