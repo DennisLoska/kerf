@@ -370,6 +370,14 @@ const NETWORK_ERROR_CODES = new Set([
   "ESOCKETTIMEDOUT",
   "ERR_SOCKET_CLOSED",
   "ERR_STREAM_PREMATURE_CLOSE",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+  "UND_ERR_DESTROYED",
+  "UND_ERR_RESET",
+  "UND_ERR_RESPONSE_STATUS_CODE",
 ]);
 
 const FETCH_NETWORK_ERROR_MESSAGES = new Set([
@@ -385,7 +393,7 @@ function isNetworkErrorCode(code: unknown): boolean {
     return false;
   }
   const normalized = code.trim().toUpperCase();
-  return NETWORK_ERROR_CODES.has(normalized) || normalized.startsWith("UND_ERR_");
+  return NETWORK_ERROR_CODES.has(normalized);
 }
 
 function isConfirmedNetworkError(error: unknown): boolean {
@@ -400,7 +408,11 @@ function isConfirmedNetworkError(error: unknown): boolean {
     visited.add(current);
 
     if (current instanceof APIConnectionError) {
-      return true;
+      if (current.cause === undefined) {
+        return true;
+      }
+      queue.push(current.cause);
+      continue;
     }
 
     const record = current as { code?: unknown; cause?: unknown; errors?: unknown };
@@ -410,6 +422,8 @@ function isConfirmedNetworkError(error: unknown): boolean {
 
     if (
       current instanceof TypeError &&
+      record.code === undefined &&
+      record.cause === undefined &&
       FETCH_NETWORK_ERROR_MESSAGES.has(current.message.trim().toLowerCase())
     ) {
       return true;
@@ -484,7 +498,13 @@ function mapTransportError(
   }
 
   if (error instanceof APIConnectionError) {
-    return classifyHttpFailure({ route, networkFailure: true, signal });
+    if (error.cause instanceof KerfError) {
+      return error.cause;
+    }
+    if (error.cause === undefined || isConfirmedNetworkError(error.cause)) {
+      return classifyHttpFailure({ route, networkFailure: true, signal });
+    }
+    return new KerfError("internal", route !== undefined ? { route } : undefined);
   }
 
   if (error instanceof APIError) {

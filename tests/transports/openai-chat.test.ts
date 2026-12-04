@@ -889,4 +889,98 @@ describe("OpenAIChatTransport retry policy", () => {
     expect((streamError as KerfError).code).toBe("provider_unavailable");
     expect((streamError as KerfError).route).toEqual(route);
   });
+
+  it("classifies UND_ERR_INVALID_ARG thrown by fetch as internal rather than provider_unavailable", async () => {
+    const directInvalidArgTransport = new OpenAIChatTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: async () => {
+        throw Object.assign(new Error("invalid argument"), { code: "UND_ERR_INVALID_ARG" });
+      },
+    });
+
+    const directError = await directInvalidArgTransport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(directError).toBeInstanceOf(KerfError);
+    expect((directError as KerfError).code).toBe("internal");
+    expect((directError as KerfError).code).not.toBe("provider_unavailable");
+    expect((directError as KerfError).route).toEqual(route);
+
+    const wrappedInvalidArgTransport = new OpenAIChatTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: async () => {
+        const cause = Object.assign(new Error("invalid argument"), {
+          code: "UND_ERR_INVALID_ARG",
+        });
+        throw new TypeError("fetch failed", { cause });
+      },
+    });
+
+    const wrappedError = await wrappedInvalidArgTransport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(wrappedError).toBeInstanceOf(KerfError);
+    expect((wrappedError as KerfError).code).toBe("internal");
+    expect((wrappedError as KerfError).code).not.toBe("provider_unavailable");
+    expect((wrappedError as KerfError).route).toEqual(route);
+
+    const undiciSocketTransport = new OpenAIChatTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: async () => {
+        const cause = Object.assign(new Error("other side closed"), {
+          code: "UND_ERR_SOCKET",
+        });
+        throw new TypeError("fetch failed", { cause });
+      },
+    });
+
+    const socketError = await undiciSocketTransport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(socketError).toBeInstanceOf(KerfError);
+    expect((socketError as KerfError).code).toBe("provider_unavailable");
+    expect((socketError as KerfError).route).toEqual(route);
+  });
+
+  it("classifies non-network custom fetch errors as internal and propagates KerfError causes", async () => {
+    const ssrfTransport = new OpenAIChatTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: async () => {
+        throw new Error("SSRF blocked");
+      },
+    });
+
+    const ssrfError = await ssrfTransport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(ssrfError).toBeInstanceOf(KerfError);
+    expect((ssrfError as KerfError).code).toBe("internal");
+    expect((ssrfError as KerfError).code).not.toBe("provider_unavailable");
+    expect((ssrfError as KerfError).route).toEqual(route);
+
+    const thrownPolicyError = new KerfError("policy");
+    const policyTransport = new OpenAIChatTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: async () => {
+        throw thrownPolicyError;
+      },
+    });
+
+    const policyError = await policyTransport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(policyError).toBe(thrownPolicyError);
+    expect(policyError).toBeInstanceOf(KerfError);
+    expect((policyError as KerfError).code).toBe("policy");
+  });
 });
