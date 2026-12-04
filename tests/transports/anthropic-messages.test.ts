@@ -1075,6 +1075,119 @@ describe("AnthropicMessagesTransport.stream", () => {
     expect(recording.requests).toHaveLength(1);
   });
 
+  it("does not emit start when message_start and ping precede an SSE error frame", async () => {
+    const { transport, recording } = setup([
+      sseResponse([
+        {
+          event: "message_start",
+          data: {
+            type: "message_start",
+            message: {
+              id: "msg_pre_output_err",
+              type: "message",
+              role: "assistant",
+              model: ANTHROPIC_MODEL,
+              content: [],
+              stop_reason: null,
+              usage: { input_tokens: 12 },
+            },
+          },
+        },
+        { event: "ping", data: { type: "ping" } },
+        {
+          event: "error",
+          data: { type: "error", error: { type: "overloaded_error", message: "overloaded" } },
+        },
+      ]),
+    ]);
+
+    const { collected, error } = await drain(
+      transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    );
+
+    expect(collected).toEqual([]);
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("provider_unavailable");
+    expect(recording.requests).toHaveLength(1);
+  });
+
+  it("emits start followed by finish for a valid empty stream with zero content deltas", async () => {
+    const { transport, recording } = setup([
+      sseResponse([
+        {
+          event: "message_start",
+          data: {
+            type: "message_start",
+            message: {
+              id: "msg_empty",
+              type: "message",
+              role: "assistant",
+              model: ANTHROPIC_MODEL,
+              content: [],
+              stop_reason: null,
+              usage: { input_tokens: 7 },
+            },
+          },
+        },
+        {
+          event: "message_delta",
+          data: {
+            type: "message_delta",
+            delta: { stop_reason: "end_turn" },
+            usage: { output_tokens: 0 },
+          },
+        },
+        { event: "message_stop", data: { type: "message_stop" } },
+      ]),
+    ]);
+
+    const events = await collect(
+      transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    );
+
+    expect(events).toEqual([
+      { type: "start", route },
+      {
+        type: "finish",
+        route,
+        reason: "stop",
+        usage: { inputTokens: 7, outputTokens: 0, totalTokens: 7 },
+      },
+    ]);
+    expect(recording.requests).toHaveLength(1);
+  });
+
+  it("emits start strictly first before text-delta, reasoning-delta, and tool-call-delta streams", async () => {
+    const { transport } = setup([
+      sseResponse(textStreamFrames(["Hi"])),
+      sseResponse(thinkingStreamFrames()),
+      sseResponse(toolStreamFrames()),
+    ]);
+
+    const textEvents = await collect(
+      transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    );
+    expect(textEvents[0]).toEqual({ type: "start", route });
+    expect(textEvents[1]?.type).toBe("text-delta");
+    expect(textEvents.filter((event) => event.type === "start")).toHaveLength(1);
+
+    const thinkingEvents = await collect(
+      transport.stream(
+        requestFor({ messages: [{ role: "user", content: "hi" }], reasoning: "preserve" }),
+      ),
+    );
+    expect(thinkingEvents[0]).toEqual({ type: "start", route });
+    expect(thinkingEvents.findIndex((event) => event.type === "reasoning-delta")).toBeGreaterThan(0);
+    expect(thinkingEvents.filter((event) => event.type === "start")).toHaveLength(1);
+
+    const toolEvents = await collect(
+      transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    );
+    expect(toolEvents[0]).toEqual({ type: "start", route });
+    expect(toolEvents[1]?.type).toBe("tool-call-delta");
+    expect(toolEvents.filter((event) => event.type === "start")).toHaveLength(1);
+  });
+
   it("rejects a truncated stream that never sends message_stop", async () => {
     const frames = textStreamFrames(["Hi"]).slice(0, -1);
     const { transport, recording } = setup([sseResponse(frames)]);
@@ -1128,7 +1241,7 @@ describe("AnthropicMessagesTransport.stream", () => {
     let cancelled = false;
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
-        // Emit message_start so the transport yields start, then keep the stream open until cancelled.
+        // Emit message_start plus first text delta so the transport yields start, then keep the stream open until cancelled.
         controller.enqueue(
           new TextEncoder().encode(
             `event: message_start\ndata: ${JSON.stringify({
@@ -1142,7 +1255,17 @@ describe("AnthropicMessagesTransport.stream", () => {
                 stop_reason: null,
                 usage: { input_tokens: 1 },
               },
-            })}\n\n`,
+            })}\n\n` +
+              `event: content_block_start\ndata: ${JSON.stringify({
+                type: "content_block_start",
+                index: 0,
+                content_block: { type: "text", text: "" },
+              })}\n\n` +
+              `event: content_block_delta\ndata: ${JSON.stringify({
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: "Hi" },
+              })}\n\n`,
           ),
         );
       },

@@ -22,17 +22,7 @@ export async function buildCatalog(providers: readonly RuntimeProvider[], option
           checkDeadline(deadline, options.signal);
           if (!attempt.signal.aborted && attempt.remainingMs() > 0) {
             for (const model of discovered) {
-              if (provider.config.kind === "opencode-go") {
-                let protocol = model.protocol;
-                try {
-                  protocol = resolveOpenCodeProtocol(provider.config, model.id);
-                } catch {
-                  // Preserve transport's reported protocol when strictProtocols rejects an unmapped model.
-                }
-                entries.set(model.id, protocol !== undefined ? { ...model, protocol } : model);
-              } else {
-                entries.set(model.id, model);
-              }
+              entries.set(model.id, model);
             }
           }
         } catch {
@@ -47,12 +37,23 @@ export async function buildCatalog(providers: readonly RuntimeProvider[], option
         const discovered = entries.get(model.id);
         entries.set(model.id, { ...discovered, ...model, ...(discovered?.capabilities || model.capabilities ? { capabilities: { ...discovered?.capabilities, ...model.capabilities } } : {}) });
       }
-      return [...entries.values()].map(model => ({
-        ...model,
-        ...(model.capabilities ? { capabilities: { ...model.capabilities } } : {}),
-        provider: provider.id,
-        allowed: matchesModel(model.id, provider.config.allow),
-      }));
+      return [...entries.values()].map(model => {
+        let protocol = model.protocol;
+        if (provider.config.kind === "opencode-go") {
+          try {
+            protocol = resolveOpenCodeProtocol(provider.config, model.id);
+          } catch {
+            // Preserve merged/discovered protocol when strictProtocols rejects an unmapped model.
+          }
+        }
+        return {
+          ...model,
+          ...(protocol !== undefined ? { protocol } : {}),
+          ...(model.capabilities ? { capabilities: { ...model.capabilities } } : {}),
+          provider: provider.id,
+          allowed: matchesModel(model.id, provider.config.allow),
+        };
+      });
     }));
     checkDeadline(deadline, options.signal);
     return { models: models.flat() };

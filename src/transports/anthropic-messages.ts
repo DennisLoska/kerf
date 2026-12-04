@@ -960,6 +960,14 @@ export class AnthropicMessagesTransport implements Transport {
     let sawMessageStop = false;
     let started = false;
 
+    function* emit(event: StreamEvent): Generator<StreamEvent> {
+      if (!started) {
+        started = true;
+        yield { type: "start", route: routeCopy };
+      }
+      yield event;
+    }
+
     try {
       for await (const sseEvent of parseSse(responseBody, signal)) {
         if (signal.aborted) {
@@ -991,11 +999,6 @@ export class AnthropicMessagesTransport implements Transport {
           continue;
         }
 
-        if (!started) {
-          started = true;
-          yield { type: "start", route: routeCopy };
-        }
-
         if (eventType === "message_start") {
           const message = isRecord(payload.message) ? payload.message : undefined;
           if (message !== undefined) {
@@ -1020,17 +1023,17 @@ export class AnthropicMessagesTransport implements Transport {
             blockTypes.set(index, "text");
             if (typeof block.text === "string" && block.text.length > 0) {
               for (const event of reasoningFilter.endReasoning()) {
-                yield event;
+                yield* emit(event);
               }
               for (const event of reasoningFilter.pushText(block.text)) {
-                yield event;
+                yield* emit(event);
               }
             }
           } else if (block.type === "thinking") {
             blockTypes.set(index, "thinking");
             if (typeof block.thinking === "string" && block.thinking.length > 0) {
               for (const event of reasoningFilter.pushReasoning(block.thinking)) {
-                yield event;
+                yield* emit(event);
               }
             }
           } else if (block.type === "tool_use") {
@@ -1041,7 +1044,7 @@ export class AnthropicMessagesTransport implements Transport {
             }
 
             for (const event of reasoningFilter.endReasoning()) {
-              yield event;
+              yield* emit(event);
             }
 
             blockTypes.set(index, "tool_use");
@@ -1057,7 +1060,7 @@ export class AnthropicMessagesTransport implements Transport {
               name,
             };
             toolAssembler.push(deltaEvent);
-            yield deltaEvent;
+            yield* emit(deltaEvent);
           }
           continue;
         }
@@ -1072,16 +1075,16 @@ export class AnthropicMessagesTransport implements Transport {
           if (delta.type === "text_delta") {
             if (typeof delta.text === "string" && delta.text.length > 0) {
               for (const event of reasoningFilter.endReasoning()) {
-                yield event;
+                yield* emit(event);
               }
               for (const event of reasoningFilter.pushText(delta.text)) {
-                yield event;
+                yield* emit(event);
               }
             }
           } else if (delta.type === "thinking_delta") {
             if (typeof delta.thinking === "string" && delta.thinking.length > 0) {
               for (const event of reasoningFilter.pushReasoning(delta.thinking)) {
-                yield event;
+                yield* emit(event);
               }
             }
           } else if (delta.type === "input_json_delta") {
@@ -1096,7 +1099,7 @@ export class AnthropicMessagesTransport implements Transport {
                 argumentsDelta: delta.partial_json,
               };
               toolAssembler.push(deltaEvent);
-              yield deltaEvent;
+              yield* emit(deltaEvent);
             }
           }
           continue;
@@ -1111,7 +1114,7 @@ export class AnthropicMessagesTransport implements Transport {
           const blockType = blockTypes.get(index);
           if (blockType === "thinking") {
             for (const event of reasoningFilter.endReasoning()) {
-              yield event;
+              yield* emit(event);
             }
           } else if (blockType === "tool_use") {
             const toolState = toolBlockStates.get(index);
@@ -1123,7 +1126,7 @@ export class AnthropicMessagesTransport implements Transport {
                 argumentsDelta: fallbackArgs,
               };
               toolAssembler.push(deltaEvent);
-              yield deltaEvent;
+              yield* emit(deltaEvent);
             }
           }
 
@@ -1160,21 +1163,21 @@ export class AnthropicMessagesTransport implements Transport {
       }
 
       for (const event of reasoningFilter.finish()) {
-        yield event;
+        yield* emit(event);
       }
 
       const assembledTools = toolAssembler.finish();
       for (const toolCall of assembledTools) {
-        yield { type: "tool-call", toolCall };
+        yield* emit({ type: "tool-call", toolCall });
       }
 
       const usage = normalizeUsage(rawUsage);
-      yield {
+      yield* emit({
         type: "finish",
         route: routeCopy,
         reason: finishReason,
         ...(usage !== undefined ? { usage } : {}),
-      };
+      });
     } catch (error) {
       throw mapTransportError(error, routeCopy, signal);
     }

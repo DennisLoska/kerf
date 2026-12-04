@@ -438,4 +438,60 @@ describe("router.listModels", () => {
     );
     recording.assertExhausted();
   });
+
+  it("applies explicit opencode-go protocols overrides over discovered metadata and configured model.protocol", async () => {
+    const recording = createRecordingFetch([
+      {
+        json: {
+          object: "list",
+          data: [
+            { id: "foo" },
+            { id: "bar" },
+            { id: "deepseek-v4.1-flash" },
+          ],
+        },
+      },
+    ]);
+    const router = createRouter({
+      providers: [
+        opencodeGo({
+          apiKey: "oc-key",
+          defaultModel: "deepseek-v4.1-flash",
+          protocols: { foo: "anthropic-messages" },
+          models: [
+            { id: "foo", name: "Foo Override", protocol: "openai-chat" },
+            { id: "bar", name: "Bar Configured", protocol: "anthropic-messages" },
+          ],
+          fetch: recording.fetch,
+        }),
+      ],
+    });
+
+    const offlineCatalog = await router.listModels();
+    expect(offlineCatalog.models.find((model) => model.id === "foo")).toMatchObject({
+      name: "Foo Override",
+      protocol: "anthropic-messages",
+    });
+    expect(offlineCatalog.models.find((model) => model.id === "bar")).toMatchObject({
+      name: "Bar Configured",
+      protocol: "anthropic-messages",
+    });
+    expect(offlineCatalog.models.find((model) => model.id === "deepseek-v4.1-flash")?.protocol).toBe(
+      "openai-chat",
+    );
+
+    const refreshedCatalog = await router.listModels({ refresh: true });
+    expect(refreshedCatalog.models.find((model) => model.id === "foo")).toMatchObject({
+      name: "Foo Override",
+      protocol: "anthropic-messages",
+    });
+    expect(refreshedCatalog.models.find((model) => model.id === "bar")).toMatchObject({
+      name: "Bar Configured",
+      protocol: "anthropic-messages",
+    });
+    expect(
+      refreshedCatalog.models.find((model) => model.id === "deepseek-v4.1-flash")?.protocol,
+    ).toBe("openai-chat");
+    recording.assertExhausted();
+  });
 });

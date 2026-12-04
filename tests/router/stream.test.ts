@@ -420,6 +420,86 @@ describe("router.stream", () => {
     },
   );
 
+  it("falls back seamlessly when Anthropic emits message_start, ping, then overloaded_error before any content", async () => {
+    const recording = createRecordingFetch([
+      {
+        sse: [
+          `event: message_start\ndata: ${JSON.stringify({
+            type: "message_start",
+            message: {
+              id: "msg_overloaded",
+              type: "message",
+              role: "assistant",
+              model: "claude-sonnet-5-5",
+              content: [],
+              stop_reason: null,
+              usage: { input_tokens: 10 },
+            },
+          })}\n\n`,
+          `event: ping\ndata: ${JSON.stringify({ type: "ping" })}\n\n`,
+          `event: error\ndata: ${JSON.stringify({
+            type: "error",
+            error: { type: "overloaded_error", message: "overloaded" },
+          })}\n\n`,
+        ],
+      },
+      {
+        sse: [
+          sseData({
+            id: "chatcmpl-fallback",
+            object: "chat.completion.chunk",
+            created: 1,
+            model: "gpt-4.1",
+            choices: [{ index: 0, delta: { role: "assistant", content: "from fallback" }, finish_reason: null }],
+          }),
+          sseData({
+            id: "chatcmpl-fallback",
+            object: "chat.completion.chunk",
+            created: 1,
+            model: "gpt-4.1",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          }),
+          sseData("[DONE]"),
+        ],
+      },
+    ]);
+
+    const router = createRouter({
+      providers: [
+        anthropic({
+          apiKey: "ant-key",
+          defaultModel: "claude-sonnet-5-5",
+          fetch: recording.fetch,
+        }),
+        openai({
+          apiKey: "oai-key",
+          defaultModel: "gpt-4.1",
+          fetch: recording.fetch,
+        }),
+      ],
+    });
+
+    const events = await collect(router.stream(REQUEST));
+
+    expect(events.filter((event) => event.type === "start")).toEqual([
+      { type: "start", route: { provider: "openai", model: "gpt-4.1" } },
+    ]);
+    expect(
+      events
+        .flatMap((event) => (event.type === "text-delta" ? [event.text] : []))
+        .join(""),
+    ).toBe("from fallback");
+    expect(events.filter((event) => event.type === "finish")).toEqual([
+      {
+        type: "finish",
+        route: { provider: "openai", model: "gpt-4.1" },
+        reason: "stop",
+      },
+    ]);
+    expect(recording.requests).toHaveLength(2);
+    recording.assertExhausted();
+  });
+
   it("falls back seamlessly when OpenAI HTTP 200 stream disconnects before its first chunk", async () => {
     const fallbackRecording = createRecordingFetch([
       {
