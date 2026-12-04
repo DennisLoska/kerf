@@ -173,7 +173,9 @@ function inspectBody(
   // leaving both the consumer's read and the upstream reader hanging. Owning the
   // abort listener keeps the same semantics in every runtime: the consumer's
   // read rejects with the signal's reason and the upstream reader is cancelled
-  // with it. Reading only on demand keeps backpressure with the consumer.
+  // with it. Reading only on demand keeps backpressure with the consumer, while
+  // `reader.closed` surfaces an upstream error even when nothing is pulling.
+  // Every terminal path releases the upstream lock once no read is pending.
   const reader = body.getReader();
   let finished = false;
   let onAbort: (() => void) | undefined;
@@ -181,16 +183,28 @@ function inspectBody(
     if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
     onAbort = undefined;
   };
+  const release = (): void => {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Already released, or a runtime that refuses while a read is pending.
+    }
+  };
   const fail = (controller: ReadableStreamDefaultController<Uint8Array>, reason: unknown): void => {
     if (finished) return;
     finished = true;
     detach();
     controller.error(reason);
-    reader.cancel(reason).catch(() => undefined);
+    // Cancelling settles any pending upstream read before the lock is released.
+    reader
+      .cancel(reason)
+      .catch(() => undefined)
+      .then(release, release);
   };
   const piped = new ReadableStream<Uint8Array>(
     {
       start(controller) {
+        reader.closed.catch((error: unknown) => fail(controller, error));
         if (!signal) return;
         if (signal.aborted) {
           fail(controller, signal.reason);
@@ -217,6 +231,7 @@ function inspectBody(
             finished = true;
             detach();
             controller.close();
+            release();
             return;
           }
           scanner.push(result.value);
@@ -225,10 +240,14 @@ function inspectBody(
           fail(controller, error);
         }
       },
-      cancel(reason) {
+      async cancel(reason) {
         finished = true;
         detach();
-        return reader.cancel(reason);
+        try {
+          await reader.cancel(reason);
+        } finally {
+          release();
+        }
       },
     },
     { highWaterMark: 0 },

@@ -26,8 +26,28 @@ function controlledBody() {
     state,
     push: (text: string) => controller.enqueue(encoder.encode(text)),
     close: () => controller.close(),
+    error: (reason: unknown) => controller.error(reason),
   };
 }
+
+function trackListeners(signal: AbortSignal) {
+  const added: unknown[] = [];
+  const removed: unknown[] = [];
+  const add = signal.addEventListener.bind(signal);
+  const remove = signal.removeEventListener.bind(signal);
+  signal.addEventListener = ((type: string, listener: EventListener, options?: AddEventListenerOptions) => {
+    added.push(listener);
+    add(type, listener, options);
+  }) as typeof signal.addEventListener;
+  signal.removeEventListener = ((type: string, listener: EventListener) => {
+    removed.push(listener);
+    remove(type, listener);
+  }) as typeof signal.removeEventListener;
+  return { added, removed };
+}
+
+/** Lets a settled upstream cancel run its follow-up callbacks. */
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 function within<T>(promise: Promise<T>, ms: number): Promise<T> {
   return Promise.race([
@@ -92,24 +112,93 @@ describe("OpenCode Go envelope inspection wrapper", () => {
 
   it("releases the request signal once an HTTP 400 body ends", async () => {
     const abort = new AbortController();
-    const added: unknown[] = [];
-    const removed: unknown[] = [];
-    const add = abort.signal.addEventListener.bind(abort.signal);
-    const remove = abort.signal.removeEventListener.bind(abort.signal);
-    abort.signal.addEventListener = ((type: string, listener: EventListener, options?: AddEventListenerOptions) => {
-      added.push(listener);
-      add(type, listener, options);
-    }) as typeof abort.signal.addEventListener;
-    abort.signal.removeEventListener = ((type: string, listener: EventListener) => {
-      removed.push(listener);
-      remove(type, listener);
-    }) as typeof abort.signal.removeEventListener;
+    const { added, removed } = trackListeners(abort.signal);
     const fetch = withOpenCodeGoEnvelopeInspection(() => Promise.resolve(new Response(ENVELOPE, { status: 400 })));
     const response = await fetch(URL, { method: "POST", body: "{}", signal: abort.signal });
     expect(await response.text()).toBe(ENVELOPE);
     expect(hasOpenCodeGoMissingSessionEnvelope(response.headers)).toBe(true);
     expect(added).toHaveLength(1);
     expect(removed).toEqual(added);
+  });
+
+  it("releases the upstream reader lock once an HTTP 400 body ends", async () => {
+    const upstream = controlledBody();
+    const fetch = withOpenCodeGoEnvelopeInspection(() => Promise.resolve(new Response(upstream.body, { status: 400 })));
+    const response = await within(fetch(URL, { method: "POST", body: "{}" }), 200);
+    const text = response.text();
+    upstream.push(ENVELOPE);
+    upstream.close();
+    expect(await within(text, 200)).toBe(ENVELOPE);
+    expect(upstream.body.locked).toBe(false);
+  });
+
+  it("releases the upstream reader lock after a consumer cancel", async () => {
+    const upstream = controlledBody();
+    const fetch = withOpenCodeGoEnvelopeInspection(() => Promise.resolve(new Response(upstream.body, { status: 400 })));
+    const response = await within(fetch(URL, { method: "POST", body: "{}" }), 200);
+    await response.body?.cancel(new Error("consumer gone"));
+    expect(upstream.body.locked).toBe(false);
+  });
+
+  it("releases the upstream reader lock after a consumer cancel races a pending upstream read", async () => {
+    const upstream = controlledBody();
+    const fetch = withOpenCodeGoEnvelopeInspection(() => Promise.resolve(new Response(upstream.body, { status: 400 })));
+    const response = await within(fetch(URL, { method: "POST", body: "{}" }), 200);
+    const reader = response.body!.getReader();
+    const pending = reader.read();
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const reason = new Error("consumer gone");
+    await within(reader.cancel(reason), 200);
+    expect((await within(pending, 200)).done).toBe(true);
+    await settle();
+    expect(upstream.state).toEqual({ cancelled: true, reason });
+    expect(upstream.body.locked).toBe(false);
+  });
+
+  it("releases the upstream reader lock after a request abort races a pending upstream read", async () => {
+    const upstream = controlledBody();
+    const abort = new AbortController();
+    const fetch = withOpenCodeGoEnvelopeInspection(() => Promise.resolve(new Response(upstream.body, { status: 400 })));
+    const response = await within(fetch(URL, { method: "POST", body: "{}", signal: abort.signal }), 200);
+    const pending = response.body!.getReader().read();
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const reason = new Error("deadline");
+    abort.abort(reason);
+    await expect(within(pending, 200)).rejects.toBe(reason);
+    await settle();
+    expect(upstream.state).toEqual({ cancelled: true, reason });
+    expect(upstream.body.locked).toBe(false);
+  });
+
+  it("releases the upstream reader lock after an upstream error during a pending read", async () => {
+    const upstream = controlledBody();
+    const fetch = withOpenCodeGoEnvelopeInspection(() => Promise.resolve(new Response(upstream.body, { status: 400 })));
+    const response = await within(fetch(URL, { method: "POST", body: "{}" }), 200);
+    const pending = response.body!.getReader().read();
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const reason = new Error("socket reset");
+    upstream.error(reason);
+    await expect(within(pending, 200)).rejects.toBe(reason);
+    await settle();
+    expect(upstream.body.locked).toBe(false);
+  });
+
+  it("errors an idle consumer's body and releases the request signal when the upstream errors without demand", async () => {
+    const upstream = controlledBody();
+    const abort = new AbortController();
+    const { added, removed } = trackListeners(abort.signal);
+    const fetch = withOpenCodeGoEnvelopeInspection(() => Promise.resolve(new Response(upstream.body, { status: 400 })));
+    const response = await within(fetch(URL, { method: "POST", body: "{}", signal: abort.signal }), 200);
+    const reader = response.body!.getReader();
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const reason = new Error("socket reset");
+    upstream.error(reason);
+    await expect(within(reader.closed, 200)).rejects.toBe(reason);
+    await expect(within(reader.read(), 200)).rejects.toBe(reason);
+    await settle();
+    expect(added).toHaveLength(1);
+    expect(removed).toEqual(added);
+    expect(upstream.body.locked).toBe(false);
   });
 
   it("leaves a non-stream request's success response untouched even when labeled as an event stream", async () => {
