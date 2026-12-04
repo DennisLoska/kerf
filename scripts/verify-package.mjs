@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +27,35 @@ const FORBIDDEN_PREFIXES = [
   ".github/",
   ".git/",
 ];
+
+const ALLOWED_DIST_EXTENSIONS = [".d.ts.map", ".js.map", ".d.ts", ".js"];
+
+async function collectSrcModules(dir, prefix = "", modules = new Set()) {
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      await collectSrcModules(join(dir, entry.name), rel, modules);
+    } else if (entry.isFile() && entry.name.endsWith(".ts") && !entry.name.endsWith(".d.ts")) {
+      modules.add(rel.slice(0, -".ts".length));
+    }
+  }
+  return modules;
+}
+
+function isValidDistPath(filePath, srcModules) {
+  const normalized = filePath.replace(/\\/g, "/");
+  if (!normalized.startsWith("dist/")) {
+    return false;
+  }
+  const relPath = normalized.slice("dist/".length);
+  const ext = ALLOWED_DIST_EXTENSIONS.find((suffix) => relPath.endsWith(suffix));
+  if (!ext) {
+    return false;
+  }
+  const moduleStem = relPath.slice(0, -ext.length);
+  return srcModules.has(moduleStem);
+}
 
 function isForbiddenPath(filePath) {
   const normalized = filePath.replace(/\\/g, "/");
@@ -250,6 +279,18 @@ async function main() {
     const forbidden = packedPaths.filter(isForbiddenPath);
     if (forbidden.length > 0) {
       throw new Error(`Packed tarball includes forbidden files: ${forbidden.join(", ")}`);
+    }
+
+    const srcModules = await collectSrcModules(join(repoRoot, "src"));
+    const unexpectedDistFiles = packedPaths.filter(
+      (filePath) =>
+        filePath.replace(/\\/g, "/").startsWith("dist/") &&
+        !isValidDistPath(filePath, srcModules),
+    );
+    if (unexpectedDistFiles.length > 0) {
+      throw new Error(
+        `Packed tarball includes unexpected dist/ artifacts: ${unexpectedDistFiles.join(", ")}`,
+      );
     }
 
     console.log(

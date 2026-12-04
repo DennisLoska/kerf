@@ -228,7 +228,7 @@ await router.complete({
 });
 ```
 
-When `model` is passed without `provider` or a `"provider/"` prefix, Kerf resolves the owning provider from configured `defaultModel`, `models`, and `allow` rules — throwing `KerfError("route_unresolved")` if zero or multiple providers match.
+When `model` is passed without `provider` or a `"provider/"` prefix, Kerf searches only providers in the configured fallback ladder (not unregistered or off-ladder providers) and resolves the owning provider from their `defaultModel`, `models`, and `allow` rules — throwing `KerfError("route_unresolved")` if zero or multiple ladder providers match.
 
 ### Allowlists
 
@@ -424,13 +424,15 @@ const guardedFetch: typeof fetch = (input, init) => {
   if (!allowedHosts.has(url.hostname)) {
     throw new Error(`Blocked egress host: ${url.hostname}`);
   }
-  return fetch(input, init);
+  return fetch(input, { ...init, redirect: "error" });
 };
 
 const router = kerf()
   .use(openai({ defaultModel: "gpt-6.2-sol", fetch: guardedFetch }))
   .build();
 ```
+
+Setting `redirect: "error"` (or `redirect: "manual"` and rejecting `3xx` responses) prevents redirect-based SSRF and credential forwarding to disallowed hosts.
 
 ---
 
