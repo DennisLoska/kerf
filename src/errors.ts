@@ -21,16 +21,75 @@ const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
 
 const DELTA_SECONDS_RE = /^\d+$/;
 const IMF_FIXDATE_RE =
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
 const RFC850_DATE_RE =
-  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT$/;
+  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
 const ASCTIME_DATE_RE =
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:\d{2}| \d) \d{2}:\d{2}:\d{2} \d{4}$/;
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{2}| \d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
+
+const MONTH_INDEX: Readonly<Record<string, number>> = {
+  Jan: 0,
+  Feb: 1,
+  Mar: 2,
+  Apr: 3,
+  May: 4,
+  Jun: 5,
+  Jul: 6,
+  Aug: 7,
+  Sep: 8,
+  Oct: 9,
+  Nov: 10,
+  Dec: 11,
+};
+
+const URL_WITH_SCHEME_RE = /[a-zA-Z][a-zA-Z\d+.-]*:\/\/[^\s]+/g;
+
+function stripUrlPartsFallback(token: string): string {
+  const schemeEnd = token.indexOf("://");
+  if (schemeEnd === -1) {
+    return token;
+  }
+
+  const prefix = token.slice(0, schemeEnd + 3);
+  let rest = token.slice(schemeEnd + 3);
+  const queryOrHashIdx = rest.search(/[?#]/);
+  if (queryOrHashIdx !== -1) {
+    rest = rest.slice(0, queryOrHashIdx);
+  }
+
+  const pathIdx = rest.indexOf("/");
+  const authority = pathIdx === -1 ? rest : rest.slice(0, pathIdx);
+  const path = pathIdx === -1 ? "" : rest.slice(pathIdx);
+  const atIdx = authority.lastIndexOf("@");
+  const host = atIdx === -1 ? authority : authority.slice(atIdx + 1);
+  return `${prefix}${host}${path}`;
+}
+
+function sanitizeUrlToken(token: string): string {
+  try {
+    const parsed = new URL(token);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return stripUrlPartsFallback(token);
+  }
+}
+
+function sanitizeRouteIdentifier(value: string): string {
+  if (!value.includes("://")) {
+    return value;
+  }
+
+  return value.replace(URL_WITH_SCHEME_RE, sanitizeUrlToken);
+}
 
 function copyRoute(route: Route): Route {
   return {
-    provider: route.provider,
-    model: route.model,
+    provider: sanitizeRouteIdentifier(route.provider),
+    model: sanitizeRouteIdentifier(route.model),
   };
 }
 
@@ -117,8 +176,99 @@ export class RoutesExhaustedError extends KerfError {
   }
 }
 
-function isHttpDate(value: string): boolean {
-  return IMF_FIXDATE_RE.test(value) || RFC850_DATE_RE.test(value) || ASCTIME_DATE_RE.test(value);
+function buildValidatedUtcTimestamp(
+  year: number,
+  monthName: string | undefined,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+): number | undefined {
+  const monthIndex = monthName === undefined ? undefined : MONTH_INDEX[monthName];
+  if (
+    monthIndex === undefined ||
+    !Number.isInteger(year) ||
+    !Number.isInteger(day) ||
+    !Number.isInteger(hour) ||
+    !Number.isInteger(minute) ||
+    !Number.isInteger(second) ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return undefined;
+  }
+
+  const ms = Date.UTC(year, monthIndex, day, hour, minute, second);
+  const date = new Date(ms);
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== monthIndex ||
+    date.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+
+  return ms;
+}
+
+function resolveTwoDigitYear(twoDigitYear: number, now: number): number {
+  const currentYear = new Date(now).getUTCFullYear();
+  const century = Math.floor(currentYear / 100) * 100;
+  let year = century + twoDigitYear;
+  if (year - currentYear > 50) {
+    year -= 100;
+  } else if (currentYear - year >= 50) {
+    year += 100;
+  }
+  return year;
+}
+
+function parseHttpDate(value: string, now: number): number | undefined {
+  const imfMatch = IMF_FIXDATE_RE.exec(value);
+  if (imfMatch !== null) {
+    const [, day, month, year, hour, minute, second] = imfMatch;
+    return buildValidatedUtcTimestamp(
+      Number(year),
+      month,
+      Number(day),
+      Number(hour),
+      Number(minute),
+      Number(second),
+    );
+  }
+
+  const rfc850Match = RFC850_DATE_RE.exec(value);
+  if (rfc850Match !== null) {
+    const [, day, month, twoDigitYear, hour, minute, second] = rfc850Match;
+    const year = resolveTwoDigitYear(Number(twoDigitYear), now);
+    return buildValidatedUtcTimestamp(
+      year,
+      month,
+      Number(day),
+      Number(hour),
+      Number(minute),
+      Number(second),
+    );
+  }
+
+  const asctimeMatch = ASCTIME_DATE_RE.exec(value);
+  if (asctimeMatch !== null) {
+    const [, month, day, hour, minute, second, year] = asctimeMatch;
+    return buildValidatedUtcTimestamp(
+      Number(year),
+      month,
+      Number(day),
+      Number(hour),
+      Number(minute),
+      Number(second),
+    );
+  }
+
+  return undefined;
 }
 
 export function parseRetryAfter(
@@ -142,12 +292,12 @@ export function parseRetryAfter(
     return Math.min(seconds * 1_000, effectiveMaxMs);
   }
 
-  if (!isHttpDate(trimmed) || !Number.isFinite(now)) {
+  if (!Number.isFinite(now)) {
     return undefined;
   }
 
-  const parsedMs = Date.parse(trimmed);
-  if (Number.isNaN(parsedMs)) {
+  const parsedMs = parseHttpDate(trimmed, now);
+  if (parsedMs === undefined) {
     return undefined;
   }
 

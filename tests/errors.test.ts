@@ -109,6 +109,56 @@ describe("KerfError", () => {
     expect(json).not.toHaveProperty("headers");
     expect(json).not.toHaveProperty("response");
   });
+
+  it("strips userinfo, query secrets, and fragments from credential-bearing URLs in route metadata", () => {
+    const leakyRoute: Route = {
+      provider: "https://user:secret@host/v1?api_key=sk-123#frag-token",
+      model: "http://token@host",
+    };
+
+    const error = new KerfError("auth", { route: leakyRoute, status: 401 });
+    const json = error.toJSON();
+    const serialized = JSON.stringify(error);
+
+    expect(error.route).toEqual({
+      provider: "https://host/v1",
+      model: "http://host/",
+    });
+    expect(json.route).toEqual({
+      provider: "https://host/v1",
+      model: "http://host/",
+    });
+    expect(serialized).not.toContain("user:secret");
+    expect(serialized).not.toContain("secret");
+    expect(serialized).not.toContain("api_key");
+    expect(serialized).not.toContain("sk-123");
+    expect(serialized).not.toContain("frag-token");
+    expect(serialized).not.toContain("token@");
+  });
+
+  it("strips embedded credential-bearing URLs while preserving ordinary route identifiers", () => {
+    const ordinaryRoute: Route = {
+      provider: "opencode-go",
+      model: "opencode-go/deepseek-v4.1-flash",
+    };
+    const embeddedRoute: Route = {
+      provider: "proxy https://alice:s3cr3t@proxy.internal/v1?token=xyz",
+      model: "gpt-6.2-sol",
+    };
+
+    const ordinaryError = new KerfError("rate_limited", { route: ordinaryRoute });
+    expect(ordinaryError.route).toEqual(ordinaryRoute);
+    expect(ordinaryError.toJSON().route).toEqual(ordinaryRoute);
+
+    const embeddedError = new KerfError("provider_unavailable", { route: embeddedRoute });
+    expect(embeddedError.route).toEqual({
+      provider: "proxy https://proxy.internal/v1",
+      model: "gpt-6.2-sol",
+    });
+    expect(JSON.stringify(embeddedError)).not.toContain("alice");
+    expect(JSON.stringify(embeddedError)).not.toContain("s3cr3t");
+    expect(JSON.stringify(embeddedError)).not.toContain("token=xyz");
+  });
 });
 
 describe("ModelNotAllowedError", () => {
@@ -156,6 +206,43 @@ describe("RoutesExhaustedError", () => {
       code: "routes_exhausted",
     });
   });
+
+  it("sanitizes credential-bearing URLs in attempt routes while preserving ordinary IDs", () => {
+    const leakyAttempts: readonly AttemptFailure[] = [
+      {
+        route: {
+          provider: "https://user:secret@host/v1?api_key=sk-123",
+          model: "http://token@host/models?key=xyz",
+        },
+        outcome: "failed",
+        code: "auth",
+      },
+      {
+        route: {
+          provider: "opencode-go",
+          model: "opencode-go/deepseek-v4.1-flash",
+        },
+        outcome: "skipped",
+        reason: "cooldown",
+      },
+    ];
+
+    const error = new RoutesExhaustedError(leakyAttempts);
+    expect(error.attempts[0]?.route).toEqual({
+      provider: "https://host/v1",
+      model: "http://host/models",
+    });
+    expect(error.attempts[1]?.route).toEqual({
+      provider: "opencode-go",
+      model: "opencode-go/deepseek-v4.1-flash",
+    });
+
+    const attemptsJson = JSON.stringify(error.attempts);
+    expect(attemptsJson).not.toContain("secret");
+    expect(attemptsJson).not.toContain("sk-123");
+    expect(attemptsJson).not.toContain("token@");
+    expect(attemptsJson).not.toContain("key=xyz");
+  });
 });
 
 describe("parseRetryAfter", () => {
@@ -191,5 +278,33 @@ describe("parseRetryAfter", () => {
     expect(parseRetryAfter("100", undefined, 1_000)).toBe(1_000);
     expect(parseRetryAfter("1", undefined, 1_000)).toBe(1_000);
     expect(parseRetryAfter("0", undefined, 1_000)).toBe(0);
+  });
+
+  it.each([
+    "Sun, 31 Feb 2026 00:00:00 GMT",
+    "Wed, 31 Apr 2026 12:00:00 GMT",
+    "Wed, 01 Jan 2026 25:00:00 GMT",
+    "Fri, 29 Feb 2026 12:00:00 GMT",
+    "Fri, 04 Dec 2026 12:60:00 GMT",
+    "Fri, 04 Dec 2026 12:00:61 GMT",
+  ])("returns undefined for impossible HTTP-date %j", (value) => {
+    const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+    expect(parseRetryAfter(value, now)).toBeUndefined();
+  });
+
+  it("parses obsolete asctime HTTP-dates as UTC regardless of local timezone", () => {
+    const targetUtc = Date.UTC(2026, 11, 4, 12, 0, 0);
+    const now = targetUtc - 30_000;
+
+    expect(parseRetryAfter("Fri Dec  4 12:00:00 2026", now)).toBe(30_000);
+    expect(parseRetryAfter("Fri Dec  4 12:00:00 2026", targetUtc)).toBe(0);
+  });
+
+  it("parses RFC 850 HTTP-dates in UTC with RFC 9110 two-digit year resolution", () => {
+    const now = Date.UTC(2026, 11, 4, 11, 59, 0);
+
+    expect(parseRetryAfter("Friday, 04-Dec-26 12:00:00 GMT", now)).toBe(60_000);
+    // 94 is >50 years in the future from 2026 (2094), so RFC 9110 resolves it to 1994 (in the past -> 0)
+    expect(parseRetryAfter("Sunday, 06-Nov-94 08:49:37 GMT", now)).toBe(0);
   });
 });
