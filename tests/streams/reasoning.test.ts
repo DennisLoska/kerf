@@ -115,4 +115,30 @@ describe("createReasoningFilter", () => {
     expect(text(events)).toBe("ab");
     expect(activity(events)).toEqual([true, false]);
   });
+
+  it("handles nested think blocks across every two-chunk split and character-at-a-time streaming", () => {
+    const input = "before<think>outer<think>inner</think>still-hidden</think>after";
+    for (let split = 0; split <= input.length; split += 1) {
+      const events = collect("strip", [input.slice(0, split), input.slice(split)]);
+      expect(text(events), `split at ${split}`).toBe("beforeafter");
+      expect(activity(events), `split at ${split}`).toEqual([true, false]);
+    }
+
+    const events = collect("strip", [...input]);
+    expect(text(events)).toBe("beforeafter");
+    expect(activity(events)).toEqual([true, false]);
+  });
+
+  it("hides an unterminated outer nested think block across chunk boundaries", () => {
+    const input = "before<think>outer<think>inner</think>still-hidden</thi";
+    for (let split = 0; split <= input.length; split += 1) {
+      const events = collect("strip", [input.slice(0, split), input.slice(split)]);
+      expect(text(events), `split at ${split}`).toBe("before");
+      expect(activity(events), `split at ${split}`).toEqual([true, false]);
+    }
+
+    const events = collect("strip", [...input]);
+    expect(text(events)).toBe("before");
+    expect(activity(events)).toEqual([true, false]);
+  });
 });

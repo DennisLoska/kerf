@@ -1,7 +1,7 @@
 import { KerfError } from "../errors.js";
 
 const FENCE_OPEN_RE = /^```(?:json)?[ \t]*\r?\n/i;
-const FENCE_CLOSE_RE = /\r?\n```$/;
+const FENCE_CLOSE_RE = /\r?\n[ \t]*```$/;
 
 function unwrapSingleFence(trimmed: string): string {
   if (!trimmed.startsWith("```")) {

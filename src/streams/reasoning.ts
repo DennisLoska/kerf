@@ -33,13 +33,13 @@ function trailingPrefixLength(text: string, start: number, target: string): numb
 export function createReasoningFilter(
   mode: "preserve" | "strip",
 ): ReasoningFilter {
-  let inThink = false;
+  let thinkDepth = 0;
   let dedicatedActive = false;
   let activityEmitted = false;
   let pending = "";
 
   function syncActivity(events: ReasoningEvent[]): void {
-    const nextActive = inThink || dedicatedActive;
+    const nextActive = thinkDepth > 0 || dedicatedActive;
     if (nextActive !== activityEmitted) {
       activityEmitted = nextActive;
       events.push({ type: "reasoning-activity", active: nextActive });
@@ -62,13 +62,13 @@ export function createReasoningFilter(
 
       let pos = 0;
       while (pos < data.length) {
-        if (!inThink) {
+        if (thinkDepth === 0) {
           const openIdx = data.indexOf(OPEN_TAG, pos);
           if (openIdx !== -1) {
             if (openIdx > pos) {
               events.push({ type: "text-delta", text: data.slice(pos, openIdx) });
             }
-            inThink = true;
+            thinkDepth = 1;
             syncActivity(events);
             pos = openIdx + OPEN_TAG.length;
             continue;
@@ -83,15 +83,25 @@ export function createReasoningFilter(
           break;
         }
 
+        const openIdx = data.indexOf(OPEN_TAG, pos);
         const closeIdx = data.indexOf(CLOSE_TAG, pos);
+        if (openIdx !== -1 && (closeIdx === -1 || openIdx < closeIdx)) {
+          thinkDepth += 1;
+          pos = openIdx + OPEN_TAG.length;
+          continue;
+        }
+
         if (closeIdx !== -1) {
-          inThink = false;
+          thinkDepth -= 1;
           syncActivity(events);
           pos = closeIdx + CLOSE_TAG.length;
           continue;
         }
 
-        const keep = trailingPrefixLength(data, pos, CLOSE_TAG);
+        const keep = Math.max(
+          trailingPrefixLength(data, pos, OPEN_TAG),
+          trailingPrefixLength(data, pos, CLOSE_TAG),
+        );
         pending = keep > 0 ? data.slice(data.length - keep) : "";
         break;
       }
@@ -130,11 +140,11 @@ export function createReasoningFilter(
       const events: ReasoningEvent[] = [];
 
       if (mode === "strip") {
-        if (!inThink && pending.length > 0) {
+        if (thinkDepth === 0 && pending.length > 0) {
           events.push({ type: "text-delta", text: pending });
         }
         pending = "";
-        inThink = false;
+        thinkDepth = 0;
       }
 
       dedicatedActive = false;

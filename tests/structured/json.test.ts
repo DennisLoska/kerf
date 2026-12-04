@@ -66,10 +66,21 @@ describe("extractJson", () => {
   });
 
   it.each([
+    ['  ```json\n  {"ok":true}\n  ```', { ok: true }],
+    ['   ```json\n   {"ok":true}\n   ```', { ok: true }],
+    ['\t```json\n\t{"ok":true}\n\t```', { ok: true }],
+    ['```json\r\n{"ok":true}\r\n  ```', { ok: true }],
+  ])("extracts fenced JSON with indented closing fence %j", (input, expected) => {
+    expect(extractJson(input)).toEqual(expected);
+  });
+
+  it.each([
     '```javascript\n{"ok":true}\n```',
     "```json\n```",
     'before\n```json\n{"ok":true}\n```',
     '```json\n{"ok":true}\n```\nafter',
+    '  ```json\n  {"ok":true}\n  ``` trailing',
+    '  ```json\n  {"ok":true}\n  prose ```',
   ])("rejects invalid fence format %j", (input) => {
     let thrown: unknown;
     try {

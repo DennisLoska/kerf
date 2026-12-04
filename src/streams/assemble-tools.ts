@@ -55,12 +55,18 @@ export function createToolCallAssembler(): ToolCallAssembler {
       }
 
       const sorted = [...entries.entries()].sort(([a], [b]) => a - b);
+      const seenIds = new Set<string>();
       const result: ToolCall[] = [];
 
       for (const [, entry] of sorted) {
         if (entry.id.trim().length === 0 || entry.name.trim().length === 0) {
           throw new KerfError("invalid_output");
         }
+
+        if (seenIds.has(entry.id)) {
+          throw new KerfError("invalid_output");
+        }
+        seenIds.add(entry.id);
 
         result.push({
           id: entry.id,

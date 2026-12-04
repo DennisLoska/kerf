@@ -100,4 +100,18 @@ describe("createToolCallAssembler", () => {
       expect((thrown as KerfError).code).toBe("invalid_output");
     },
   );
+
+  it("rejects duplicate tool-call ids across distinct indexes", () => {
+    const assembler = createToolCallAssembler();
+    assembler.push(delta(0, { id: "call-dup", name: "first", argumentsDelta: "{}" }));
+    assembler.push(delta(1, { id: "call-dup", name: "second", argumentsDelta: "{}" }));
+    let thrown: unknown;
+    try {
+      assembler.finish();
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(KerfError);
+    expect((thrown as KerfError).code).toBe("invalid_output");
+  });
 });
