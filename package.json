@@ -1,0 +1,68 @@
+{
+  "name": "kerf",
+  "version": "0.1.0",
+  "description": "A composable, quota-aware TypeScript LLM router.",
+  "license": "MIT",
+  "author": "Dennis Loska",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DennisLoska/kerf.git"
+  },
+  "homepage": "https://github.com/DennisLoska/kerf#readme",
+  "bugs": {
+    "url": "https://github.com/DennisLoska/kerf/issues"
+  },
+  "keywords": [
+    "llm",
+    "ai",
+    "router",
+    "openai",
+    "anthropic",
+    "opencode",
+    "fallback",
+    "sdk",
+    "typescript"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint .",
+    "test": "npm run build && vitest run",
+    "test:watch": "npm run build && vitest",
+    "test:coverage": "npm run build && vitest run --coverage",
+    "build": "tsc -p tsconfig.build.json",
+    "verify:package": "npm run build && node scripts/verify-package.mjs",
+    "prepublishOnly": "npm run typecheck && npm run lint && npm run test && npm run build"
+  },
+  "dependencies": {
+    "openai": "^7.69.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.7",
+    "@vitest/coverage-v8": "^5.1.2",
+    "eslint": "^10.16.0",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2"
+  }
+}
