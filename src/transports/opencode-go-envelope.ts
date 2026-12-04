@@ -54,7 +54,9 @@ function createSseScanner(onMissingSession: () => void): {
   push(chunk: Uint8Array): void;
   end(): void;
 } {
-  const decoder = new TextDecoder("utf-8");
+  // The SDK decodes each SSE line independently, stripping one leading BOM.
+  // Preserve BOMs during incremental decoding and normalize them per line.
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   let buffer = "";
   let pendingCr = false;
   let eventName: string | undefined;
@@ -99,6 +101,7 @@ function createSseScanner(onMissingSession: () => void): {
   }
 
   function line(text: string): void {
+    if (text.startsWith("\uFEFF")) text = text.slice(1);
     if (text === "") {
       dispatch();
       return;

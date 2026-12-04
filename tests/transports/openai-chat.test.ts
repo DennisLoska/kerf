@@ -1472,6 +1472,27 @@ describe("OpenCode Go MissingSessionID exact diagnostic at the Chat transport", 
     expect((await streamError(exact.transport, goRequest())).code).toBe("configuration");
   });
 
+  it("matches the SDK's per-line BOM normalization before considering later SSE errors", async () => {
+    const laterEnvelope = sseData({ type: "MissingSessionID", error: { message: "x" } });
+    for (const first of [
+      "\uFEFF" + sseData({ error: { type: "overloaded", message: "x" } }),
+      "\uFEFFevent: error\n" + sseData({ type: "overloaded", message: "x" }),
+    ]) {
+      const { transport } = goSetup([{ sse: [": prelude\n" + first + laterEnvelope] }]);
+      expect((await streamError(transport, goRequest())).code).toBe("internal");
+    }
+    const exact = goSetup([{ sse: [": prelude\n\uFEFF" + laterEnvelope] }]);
+    expect((await streamError(exact.transport, goRequest())).code).toBe("configuration");
+    const doubleBom = goSetup([{ sse: [
+      "\uFEFF\uFEFF" + sseData({ error: { type: "overloaded", message: "x" } }) + laterEnvelope,
+    ] }]);
+    expect((await streamError(doubleBom.transport, goRequest())).code).toBe("configuration");
+    const httpBom = goSetup([{ status: 400, text: "\uFEFF" + JSON.stringify({
+      type: "MissingSessionID", error: { message: "x" },
+    }), headers: { "content-type": "application/json" } }]);
+    expect(await completeError(httpBom.transport, goRequest())).toMatchObject({ code: "configuration", status: 400 });
+  });
+
   it("reports the exact diagnostic before the prompt-cache compatibility retry (complete and stream)", async () => {
     const body = { type: "MissingSessionID", error: cacheRejection };
     const complete = goSetup([{ status: 400, json: body }]);
