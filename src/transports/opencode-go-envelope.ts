@@ -62,17 +62,15 @@ function createSseScanner(onMissingSession: () => void): {
       done = true;
       return;
     }
-    // The SDK yields named `thread.*` events without checking them for errors.
-    if (name?.startsWith("thread.") === true) {
-      return;
-    }
-    // Cheap prefilter: a payload that never mentions "error" cannot make the SDK throw.
-    if (!isErrorEvent && !data.includes("error")) {
-      return;
-    }
+    // Same order as the SDK: parse every payload first (escaped property names
+    // only decode here, so no text prefilter), stop where malformed JSON throws.
     const parsed = parseJson(data);
     if (parsed === undefined) {
       done = true;
+      return;
+    }
+    // The SDK yields named `thread.*` events without checking them for errors.
+    if (name?.startsWith("thread.") === true) {
       return;
     }
     const sdkThrows =

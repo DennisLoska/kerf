@@ -19,13 +19,18 @@ function hasExactIdentifier(value: unknown, identifier: string): boolean {
   return record.type === identifier || record.code === identifier;
 }
 
+/** True only when this object itself carries the exact identifier as `type` or `code`; never recurses. */
+export function hasOpenCodeGoMissingSessionIdentifier(value: unknown): boolean {
+  return hasExactIdentifier(value, OPENCODE_GO_MISSING_SESSION);
+}
+
 /**
  * True only when a parsed error payload carries the exact OpenCode Go
  * MissingSessionID identifier as `type` or `code`, either at the top level or in
  * the nested `error` object. Message text is never inspected.
  */
 export function isOpenCodeGoMissingSession(payload: unknown): boolean {
-  if (hasExactIdentifier(payload, OPENCODE_GO_MISSING_SESSION)) {
+  if (hasOpenCodeGoMissingSessionIdentifier(payload)) {
     return true;
   }
   if (typeof payload !== "object" || payload === null) {
