@@ -48,15 +48,25 @@ const CANARIES = {
 
 const ALL_CANARIES: readonly string[] = Object.values(CANARIES);
 
-const ALLOWED_ERROR_OWN_KEYS = new Set([
+const ALLOWED_ERROR_JSON_KEYS = new Set([
   "name",
   "message",
-  "stack",
   "code",
   "route",
   "status",
   "retryAfterMs",
+]);
+
+const ALLOWED_ERROR_OWN_KEYS = new Set([
+  ...ALLOWED_ERROR_JSON_KEYS,
+  "stack",
   "attempts",
+  // Standard JavaScriptCore (Bun) Error metadata own properties
+  "line",
+  "column",
+  "sourceURL",
+  "originalLine",
+  "originalColumn",
 ]);
 
 function assertNoCanary(text: string, label: string): void {
@@ -72,15 +82,21 @@ function assertCleanKerfError(error: unknown): void {
   expect("response" in err).toBe(false);
   expect("body" in err).toBe(false);
   expect("headers" in err).toBe(false);
+  expect("request" in err).toBe(false);
   expect("error" in err).toBe(false);
 
   for (const key of Object.getOwnPropertyNames(err)) {
     expect(ALLOWED_ERROR_OWN_KEYS.has(key), `unexpected error property: ${key}`).toBe(true);
   }
 
+  const serialized = err.toJSON();
+  for (const key of Object.keys(serialized)) {
+    expect(ALLOWED_ERROR_JSON_KEYS.has(key), `unexpected error.toJSON() key: ${key}`).toBe(true);
+  }
+
   assertNoCanary(err.message, "error.message");
   assertNoCanary(JSON.stringify(err), "JSON.stringify(error)");
-  assertNoCanary(JSON.stringify(err.toJSON()), "error.toJSON()");
+  assertNoCanary(JSON.stringify(serialized), "error.toJSON()");
   if (err instanceof RoutesExhaustedError) {
     assertNoCanary(JSON.stringify(err.attempts), "RoutesExhaustedError.attempts");
   }

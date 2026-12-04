@@ -18,9 +18,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function resolveHomeDir(): string {
+  const fromEnv =
+    process.platform === "win32"
+      ? process.env.USERPROFILE?.trim() || process.env.HOME?.trim()
+      : process.env.HOME?.trim() || process.env.USERPROFILE?.trim();
+  return fromEnv || homedir();
+}
+
 async function readOpenCodeGoAuthKey(config: OpenCodeGoConfig): Promise<string | undefined> {
   const authPath =
-    nonEmpty(config.authFile) ?? join(homedir(), ".local", "share", "opencode", "auth.json");
+    nonEmpty(config.authFile) ??
+    join(resolveHomeDir(), ".local", "share", "opencode", "auth.json");
 
   let raw: string;
   try {

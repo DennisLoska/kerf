@@ -31,12 +31,20 @@ function getErrorCode(error: unknown): string | undefined {
   return undefined;
 }
 
+function resolveHomeDir(): string {
+  const fromEnv =
+    process.platform === "win32"
+      ? process.env.USERPROFILE?.trim() || process.env.HOME?.trim()
+      : process.env.HOME?.trim() || process.env.USERPROFILE?.trim();
+  return fromEnv || homedir();
+}
+
 function resolveDefaultCooldownPath(): string {
   const xdgCacheHome = process.env.XDG_CACHE_HOME?.trim();
   if (xdgCacheHome) {
     return join(xdgCacheHome, "kerf", "cooldowns.json");
   }
-  return join(homedir(), ".cache", "kerf", "cooldowns.json");
+  return join(resolveHomeDir(), ".cache", "kerf", "cooldowns.json");
 }
 
 function cloneCooldown(cooldown: Cooldown): Cooldown {

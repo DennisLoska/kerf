@@ -121,7 +121,7 @@ describe("fileCooldownStore", () => {
 
     await store.set(entry);
 
-    await expect(access(nestedPath)).resolves.toBeUndefined();
+    await access(nestedPath);
     await expect(store.get("created")).resolves.toEqual(entry);
   });
 
