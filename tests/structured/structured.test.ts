@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { createRouter, custom, KerfError, memoryCooldownStore } from "../../src/index.js";
+import { anthropic, createRouter, custom, KerfError, memoryCooldownStore, openai } from "../../src/index.js";
 import { createDeadline } from "../../src/router/deadline.js";
 import { completeStructured } from "../../src/structured/structured.js";
 import type { StructuredCapabilityMemo } from "../../src/structured/structured.js";
+import { classifyHttpFailure } from "../../src/transports/http-errors.js";
 import type { CooldownStore, RouterEvent, StructuredSchema, Transport } from "../../src/types.js";
 import { fakeTransport } from "../helpers/fake-transport.js";
+import { createRecordingFetch } from "../helpers/fetch.js";
 
 const REQUEST = { messages: [{ role: "user" as const, content: "Return a city." }] };
 
@@ -569,5 +571,203 @@ describe("router.completeObject", () => {
     } finally {
       deadline.dispose();
     }
+  });
+
+  it("does not poison the capability memo when OpenAI Chat rejects a URL file part", async () => {
+    const recording = createRecordingFetch([
+      {
+        json: {
+          id: "chatcmpl-ok",
+          object: "chat.completion",
+          created: 1,
+          model: "gpt-4.1",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: '{"answer":42}' },
+              finish_reason: "stop",
+            },
+          ],
+        },
+      },
+    ]);
+    const router = createRouter({
+      providers: [
+        openai({
+          apiKey: "test-key",
+          defaultModel: "gpt-4.1",
+          fetch: recording.fetch,
+        }),
+      ],
+    });
+
+    const firstError = await capture(
+      router.completeObject({
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "file",
+                source: { type: "url", url: "https://files.invalid/doc.pdf" },
+                mediaType: "application/pdf",
+              },
+            ],
+          },
+        ],
+        schema: answerSchema(),
+      }),
+    );
+
+    expect(firstError).toBeInstanceOf(KerfError);
+    expect((firstError as KerfError).code).toBe("unsupported_capability");
+    expect(Object.keys((firstError as KerfError).toJSON())).toEqual([
+      "name",
+      "message",
+      "code",
+      "route",
+    ]);
+    expect(recording.requests).toHaveLength(0);
+
+    const second = await router.completeObject({
+      ...REQUEST,
+      schema: answerSchema(),
+    });
+
+    expect(second.mode).toBe("json_schema");
+    expect(second.value).toEqual({ answer: 42 });
+    expect(recording.requests).toHaveLength(1);
+    recording.assertExhausted();
+  });
+
+  it("does not poison prompt mode when Anthropic rejects an unsupported file media type", async () => {
+    const recording = createRecordingFetch([
+      {
+        json: {
+          id: "msg-ok",
+          type: "message",
+          role: "assistant",
+          model: "claude-sonnet-5-5",
+          content: [{ type: "text", text: '{"answer":77}' }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 10, output_tokens: 5 },
+        },
+      },
+    ]);
+    const router = createRouter({
+      providers: [
+        anthropic({
+          apiKey: "test-key",
+          defaultModel: "claude-sonnet-5-5",
+          fetch: recording.fetch,
+        }),
+      ],
+    });
+
+    const firstError = await capture(
+      router.completeObject({
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "file",
+                source: { type: "base64", data: "UEsDBA==" },
+                mediaType: "application/zip",
+                filename: "archive.zip",
+              },
+            ],
+          },
+        ],
+        schema: answerSchema(),
+      }),
+    );
+
+    expect(firstError).toBeInstanceOf(KerfError);
+    expect((firstError as KerfError).code).toBe("unsupported_capability");
+    expect(recording.requests).toHaveLength(0);
+
+    const second = await router.completeObject({
+      ...REQUEST,
+      schema: answerSchema(),
+    });
+
+    expect(second.mode).toBe("prompt");
+    expect(second.value).toEqual({ answer: 77 });
+    expect(recording.requests).toHaveLength(1);
+    recording.assertExhausted();
+  });
+
+  it("never memoizes prompt mode as unsupported when prompt throws unsupported_capability", async () => {
+    const memo: StructuredCapabilityMemo = new Map();
+    const route = { provider: "primary", model: "primary-default" };
+    const deadline = createDeadline(5_000);
+    try {
+      const error = await capture(
+        completeStructured(
+          { ...REQUEST, schema: answerSchema(), modes: ["prompt"] },
+          (operation) =>
+            operation(
+              route,
+              async () => {
+                throw new KerfError("unsupported_capability", { route });
+              },
+              deadline,
+            ),
+          memo,
+        ),
+      );
+
+      expect(error).toBeInstanceOf(KerfError);
+      expect((error as KerfError).code).toBe("unsupported_capability");
+      expect(memo.size).toBe(0);
+
+      const second = await completeStructured(
+        { ...REQUEST, schema: answerSchema(), modes: ["prompt"] },
+        (operation) =>
+          operation(
+            route,
+            async () => ({ route, text: '{"answer":99}', toolCalls: [], finishReason: "stop" }),
+            deadline,
+          ),
+        memo,
+      );
+
+      expect(second.mode).toBe("prompt");
+      expect(second.value).toEqual({ answer: 99 });
+      expect(memo.size).toBe(0);
+    } finally {
+      deadline.dispose();
+    }
+  });
+
+  it("does not downgrade or memoize on non-response-format HTTP capability errors like prompt_cache_key", async () => {
+    const transport = fakeTransport({
+      completions: [
+        {
+          error: classifyHttpFailure({
+            route: { provider: "primary", model: "primary-default" },
+            status: 400,
+            parameter: "prompt_cache_key",
+            providerCode: "unsupported_parameter",
+          }),
+        },
+        { text: '{"answer":55}' },
+      ],
+    });
+    const router = createRouter({ providers: [providerFor("primary", transport)] });
+
+    const error = await capture(router.completeObject({ ...REQUEST, schema: answerSchema() }));
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("unsupported_capability");
+    expect(transport.completionRequests).toHaveLength(1);
+
+    const second = await router.completeObject({ ...REQUEST, schema: answerSchema() });
+    expect(second.mode).toBe("json_schema");
+    expect(second.value).toEqual({ answer: 55 });
+    expect(transport.completionRequests).toHaveLength(2);
+    expect(transport.completionRequests[1]?.request.responseFormat).toMatchObject({
+      type: "json_schema",
+    });
   });
 });

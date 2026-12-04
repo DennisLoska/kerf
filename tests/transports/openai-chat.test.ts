@@ -673,6 +673,83 @@ describe("OpenAIChatTransport.stream", () => {
     expect((error as KerfError).code).toBe("aborted");
     expect(requestAt(recording.requests, 0).signal?.aborted).toBe(true);
   });
+
+  it("rejects a truncated stream that closes without a finish_reason chunk", async () => {
+    const { transport, recording } = setup([
+      {
+        sse: [
+          sseData(streamChunk({ role: "assistant", content: "partial" })),
+        ],
+      },
+    ]);
+
+    const collected: StreamEvent[] = [];
+    let caught: unknown;
+    try {
+      for await (const event of transport.stream(
+        requestFor({ messages: [{ role: "user", content: "hi" }] }),
+      )) {
+        collected.push(event);
+      }
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(KerfError);
+    expect((caught as KerfError).code).toBe("invalid_output");
+    expect((caught as KerfError).route).toEqual(route);
+    expect(collected.some((event) => event.type === "finish")).toBe(false);
+    expect(textOf(collected)).toBe("partial");
+    expect(recording.requests).toHaveLength(1);
+  });
+
+  it("rejects an empty stream without emitting start or finish", async () => {
+    const { transport, recording } = setup([{ sse: [sseData("[DONE]")] }]);
+
+    const collected: StreamEvent[] = [];
+    let caught: unknown;
+    try {
+      for await (const event of transport.stream(
+        requestFor({ messages: [{ role: "user", content: "hi" }] }),
+      )) {
+        collected.push(event);
+      }
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(collected).toEqual([]);
+    expect(caught).toBeInstanceOf(KerfError);
+    expect((caught as KerfError).code).toBe("invalid_output");
+    expect((caught as KerfError).route).toEqual(route);
+    expect(recording.requests).toHaveLength(1);
+  });
+
+  it("defers start until the first non-error chunk arrives", async () => {
+    const errorChunkSetup = setup([
+      {
+        sse: [
+          `event: error\ndata: ${JSON.stringify({ error: { message: "overloaded", type: "server_error" } })}\n\n`,
+        ],
+      },
+    ]);
+
+    const collected: StreamEvent[] = [];
+    let caught: unknown;
+    try {
+      for await (const event of errorChunkSetup.transport.stream(
+        requestFor({ messages: [{ role: "user", content: "hi" }] }),
+      )) {
+        collected.push(event);
+      }
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(collected).toEqual([]);
+    expect(caught).toBeInstanceOf(KerfError);
+    expect((caught as KerfError).route).toEqual(route);
+  });
 });
 
 describe("OpenAIChatTransport catalog and health", () => {

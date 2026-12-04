@@ -171,6 +171,17 @@ export class RoutesExhaustedError extends KerfError {
   }
 }
 
+const NON_RESPONSE_FORMAT_CAPABILITY_ERRORS = new WeakSet<KerfError>();
+
+export function markNonResponseFormatCapabilityError(error: KerfError): KerfError {
+  NON_RESPONSE_FORMAT_CAPABILITY_ERRORS.add(error);
+  return error;
+}
+
+export function isNonResponseFormatCapabilityError(error: unknown): boolean {
+  return error instanceof KerfError && NON_RESPONSE_FORMAT_CAPABILITY_ERRORS.has(error);
+}
+
 function buildValidatedUtcTimestamp(
   year: number,
   monthName: string | undefined,

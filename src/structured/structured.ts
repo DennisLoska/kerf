@@ -1,4 +1,4 @@
-import { KerfError } from "../errors.js";
+import { isNonResponseFormatCapabilityError, KerfError } from "../errors.js";
 import { cancellable, checkDeadline } from "../router/deadline.js";
 import type { Deadline } from "../router/deadline.js";
 import { extractJson } from "./json.js";
@@ -73,7 +73,14 @@ export async function completeStructured<T>(
       try {
         completion = await attempt(prepared);
       } catch (error) {
-        if (!(error instanceof KerfError) || error.code !== "unsupported_capability") throw error;
+        if (
+          mode === "prompt" ||
+          !(error instanceof KerfError) ||
+          error.code !== "unsupported_capability" ||
+          isNonResponseFormatCapabilityError(error)
+        ) {
+          throw error;
+        }
         let unsupported = memo.get(key);
         if (!unsupported) {
           unsupported = new Set();

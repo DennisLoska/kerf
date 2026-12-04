@@ -1040,16 +1040,38 @@ describe("AnthropicMessagesTransport.stream", () => {
     { errorType: "rate_limit_error", code: "rate_limited" },
     { errorType: "overloaded_error", code: "provider_unavailable" },
     { errorType: "content_policy_violation", code: "policy" },
-  ])("classifies an SSE $errorType frame as $code", async ({ errorType, code }) => {
+  ])("classifies an SSE $errorType frame as $code without emitting start", async ({ errorType, code }) => {
     const { transport, recording } = setup([sseErrorResponse(errorType)]);
 
     const { collected, error } = await drain(
       transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
     );
 
+    expect(collected).toEqual([]);
     expect(error).toBeInstanceOf(KerfError);
     expect((error as KerfError).code).toBe(code);
     expect(collected.some((event) => event.type === "finish")).toBe(false);
+    expect(recording.requests).toHaveLength(1);
+  });
+
+  it("does not emit start when ping precedes an initial SSE error frame", async () => {
+    const { transport, recording } = setup([
+      sseResponse([
+        { event: "ping", data: { type: "ping" } },
+        {
+          event: "error",
+          data: { type: "error", error: { type: "overloaded_error", message: "busy" } },
+        },
+      ]),
+    ]);
+
+    const { collected, error } = await drain(
+      transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    );
+
+    expect(collected).toEqual([]);
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("provider_unavailable");
     expect(recording.requests).toHaveLength(1);
   });
 
@@ -1105,8 +1127,24 @@ describe("AnthropicMessagesTransport.stream", () => {
   it("cancels the response body stream when the caller breaks on the start event", async () => {
     let cancelled = false;
     const body = new ReadableStream<Uint8Array>({
-      start() {
-        // Keep the stream open until cancelled by consumer cleanup.
+      start(controller) {
+        // Emit message_start so the transport yields start, then keep the stream open until cancelled.
+        controller.enqueue(
+          new TextEncoder().encode(
+            `event: message_start\ndata: ${JSON.stringify({
+              type: "message_start",
+              message: {
+                id: "msg_cancel",
+                type: "message",
+                role: "assistant",
+                model: ANTHROPIC_MODEL,
+                content: [],
+                stop_reason: null,
+                usage: { input_tokens: 1 },
+              },
+            })}\n\n`,
+          ),
+        );
       },
       cancel() {
         cancelled = true;

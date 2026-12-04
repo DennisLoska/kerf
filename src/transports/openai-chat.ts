@@ -24,7 +24,11 @@ import type {
 import type { CompletionUsage } from "openai/resources/completions";
 import type { Stream } from "openai/core/streaming";
 
-import { KerfError } from "../errors.js";
+import {
+  isNonResponseFormatCapabilityError,
+  KerfError,
+  markNonResponseFormatCapabilityError,
+} from "../errors.js";
 import { createToolCallAssembler } from "../streams/assemble-tools.js";
 import { createReasoningFilter } from "../streams/reasoning.js";
 import type {
@@ -148,7 +152,9 @@ function toUserContentPart(part: ContentPart, route: Route): ChatCompletionConte
 
     case "file": {
       if (part.source.type === "url") {
-        throw new KerfError("unsupported_capability", { route });
+        throw markNonResponseFormatCapabilityError(
+          new KerfError("unsupported_capability", { route }),
+        );
       }
       return {
         type: "file",
@@ -481,11 +487,14 @@ function mapTransportError(
     if (error.route !== undefined || route === undefined) {
       return error;
     }
-    return new KerfError(error.code, {
+    const wrapped = new KerfError(error.code, {
       route,
       ...(error.status !== undefined ? { status: error.status } : {}),
       ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
     });
+    return isNonResponseFormatCapabilityError(error)
+      ? markNonResponseFormatCapabilityError(wrapped)
+      : wrapped;
   }
 
   if (signal.aborted || isAbortLikeError(error)) {
@@ -802,12 +811,12 @@ export class OpenAIChatTransport implements Transport {
     const toolAssembler = createToolCallAssembler();
 
     let finishReason: FinishReason = "unknown";
+    let receivedFinish = false;
+    let started = false;
     let usage: Usage | undefined;
     let completed = false;
 
     try {
-      yield { type: "start", route: routeCopy };
-
       for await (const chunk of sdkStream) {
         if (signal.aborted) {
           throw new KerfError("aborted", { route: routeCopy });
@@ -819,6 +828,10 @@ export class OpenAIChatTransport implements Transport {
         }
 
         const choice = chunk.choices[0];
+        if (!started) {
+          started = true;
+          yield { type: "start", route: routeCopy };
+        }
         if (choice === undefined) {
           continue;
         }
@@ -864,11 +877,16 @@ export class OpenAIChatTransport implements Transport {
 
         if (choice.finish_reason != null) {
           finishReason = normalizeFinishReason(choice.finish_reason);
+          receivedFinish = true;
         }
       }
 
       if (signal.aborted) {
         throw new KerfError("aborted", { route: routeCopy });
+      }
+
+      if (!receivedFinish) {
+        throw new KerfError("invalid_output", { route: routeCopy });
       }
 
       for (const event of reasoningFilter.finish()) {

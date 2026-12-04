@@ -1,4 +1,8 @@
-import { KerfError } from "../errors.js";
+import {
+  isNonResponseFormatCapabilityError,
+  KerfError,
+  markNonResponseFormatCapabilityError,
+} from "../errors.js";
 import { createToolCallAssembler } from "../streams/assemble-tools.js";
 import { createReasoningFilter } from "../streams/reasoning.js";
 import type {
@@ -298,11 +302,14 @@ function mapTransportError(
     if (error.route !== undefined || route === undefined) {
       return error;
     }
-    return new KerfError(error.code, {
+    const wrapped = new KerfError(error.code, {
       route,
       ...(error.status !== undefined ? { status: error.status } : {}),
       ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
     });
+    return isNonResponseFormatCapabilityError(error)
+      ? markNonResponseFormatCapabilityError(wrapped)
+      : wrapped;
   }
 
   if (signal.aborted || isAbortLikeError(error)) {
@@ -473,7 +480,9 @@ function toUserContentBlock(part: ContentPart, route: Route): AnthropicUserConte
 
     case "file": {
       if (part.mediaType.trim().toLowerCase() !== "application/pdf") {
-        throw new KerfError("unsupported_capability", { route });
+        throw markNonResponseFormatCapabilityError(
+          new KerfError("unsupported_capability", { route }),
+        );
       }
       if (part.source.type === "url") {
         return {
@@ -949,12 +958,9 @@ export class AnthropicMessagesTransport implements Transport {
 
     let finishReason: FinishReason = "unknown";
     let sawMessageStop = false;
-    let sseEntered = false;
+    let started = false;
 
     try {
-      yield { type: "start", route: routeCopy };
-
-      sseEntered = true;
       for await (const sseEvent of parseSse(responseBody, signal)) {
         if (signal.aborted) {
           throw new KerfError("aborted", { route: routeCopy });
@@ -983,6 +989,11 @@ export class AnthropicMessagesTransport implements Transport {
 
         if (eventType === "ping") {
           continue;
+        }
+
+        if (!started) {
+          started = true;
+          yield { type: "start", route: routeCopy };
         }
 
         if (eventType === "message_start") {
@@ -1166,10 +1177,6 @@ export class AnthropicMessagesTransport implements Transport {
       };
     } catch (error) {
       throw mapTransportError(error, routeCopy, signal);
-    } finally {
-      if (!sseEntered && !responseBody.locked) {
-        await responseBody.cancel().catch(() => undefined);
-      }
     }
   }
 

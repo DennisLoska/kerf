@@ -1,4 +1,4 @@
-import { KerfError, parseRetryAfter } from "../errors.js";
+import { KerfError, markNonResponseFormatCapabilityError, parseRetryAfter } from "../errors.js";
 import type { KerfErrorOptions } from "../errors.js";
 import type { Route } from "../types.js";
 
@@ -97,13 +97,19 @@ export function classifyHttpFailure(input: ClassifyHttpFailureInput): KerfError 
 
     if (providerCode !== undefined) {
       if (UNSUPPORTED_CAPABILITY_CODES.has(providerCode)) {
-        return new KerfError("unsupported_capability", errorOptions(route, status));
+        const error = new KerfError("unsupported_capability", errorOptions(route, status));
+        return parameter !== undefined && parameter !== "response_format"
+          ? markNonResponseFormatCapabilityError(error)
+          : error;
       }
       return new KerfError("invalid_request", errorOptions(route, status));
     }
 
     if (parameter !== undefined && UNSUPPORTED_CAPABILITY_PARAMETERS.has(parameter)) {
-      return new KerfError("unsupported_capability", errorOptions(route, status));
+      const error = new KerfError("unsupported_capability", errorOptions(route, status));
+      return parameter !== "response_format"
+        ? markNonResponseFormatCapabilityError(error)
+        : error;
     }
 
     return new KerfError("invalid_request", errorOptions(route, status));

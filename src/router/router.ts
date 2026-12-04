@@ -1,7 +1,13 @@
 import { matchesModel, mergeHeaders, normalizeConfig } from "../config.js";
 import type { NormalizedRouterConfig, NormalizedProviderConfig } from "../config.js";
 import { memoryCooldownStore } from "../cooldowns/memory.js";
-import { KerfError, ModelNotAllowedError, RoutesExhaustedError } from "../errors.js";
+import {
+  isNonResponseFormatCapabilityError,
+  KerfError,
+  markNonResponseFormatCapabilityError,
+  ModelNotAllowedError,
+  RoutesExhaustedError,
+} from "../errors.js";
 import { createRuntimeProvider } from "../providers/index.js";
 import type { RuntimeProvider } from "../providers/index.js";
 import { buildCatalog } from "../catalog.js";
@@ -163,6 +169,9 @@ class RequestRun {
         : error instanceof KerfError
           ? new KerfError(error.code, { route, status: error.status, retryAfterMs: error.retryAfterMs })
           : new KerfError("internal", { route });
+    if (normalized.code === "unsupported_capability" && isNonResponseFormatCapabilityError(error)) {
+      markNonResponseFormatCapabilityError(normalized);
+    }
     this.reason = normalized.code;
     this.attempts.push({ route, outcome: "failed", code: normalized.code });
     this.emit({ type: "attempt-failed", route: safeRoute(route), code: normalized.code });
