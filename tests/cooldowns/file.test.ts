@@ -9,6 +9,7 @@ import {
   readdir,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -255,12 +256,16 @@ describe("fileCooldownStore", () => {
 
   it("defaults to XDG_CACHE_HOME", async () => {
     const cacheHome = join(directory, "cache-home");
+    const ignoredHome = join(directory, "ignored-home");
     const entry = cooldown("xdg", Date.now() + 60_000);
 
-    await withEnv({ XDG_CACHE_HOME: cacheHome }, async () => {
-      const store = fileCooldownStore();
-      await store.set(entry);
-    });
+    await withEnv(
+      { XDG_CACHE_HOME: cacheHome, HOME: ignoredHome, USERPROFILE: ignoredHome },
+      async () => {
+        const store = fileCooldownStore();
+        await store.set(entry);
+      },
+    );
 
     const expectedPath = join(cacheHome, "kerf", "cooldowns.json");
     const snapshot = await readSnapshot(expectedPath);
@@ -271,7 +276,7 @@ describe("fileCooldownStore", () => {
     const home = join(directory, "home");
     const entry = cooldown("home", Date.now() + 60_000);
 
-    await withEnv({ XDG_CACHE_HOME: undefined, HOME: home }, async () => {
+    await withEnv({ XDG_CACHE_HOME: undefined, HOME: home, USERPROFILE: home }, async () => {
       const store = fileCooldownStore();
       await store.set(entry);
     });
@@ -285,7 +290,7 @@ describe("fileCooldownStore", () => {
     const home = join(directory, "empty-home");
     const entry = cooldown("empty-home", Date.now() + 60_000);
 
-    await withEnv({ XDG_CACHE_HOME: "", HOME: home }, async () => {
+    await withEnv({ XDG_CACHE_HOME: "", HOME: home, USERPROFILE: home }, async () => {
       const store = fileCooldownStore();
       await store.set(entry);
     });
@@ -445,4 +450,52 @@ describe("fileCooldownStore", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("fails safely with a bounded timeout when a directory occupies the lock path", async () => {
+    const lockPath = `${storePath}.lock`;
+    await mkdir(lockPath);
+
+    const store = fileCooldownStore({ path: storePath, lockTimeoutMs: 80 });
+    const startedAt = performance.now();
+
+    await expect(store.set(cooldown("blocked-by-dir", Date.now() + 60_000))).rejects.toThrow(
+      /Timed out waiting for file lock after 80ms/,
+    );
+    expect(performance.now() - startedAt).toBeLessThan(2_000);
+    expect((await lstat(lockPath)).isDirectory()).toBe(true);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "fails safely with a bounded timeout without following or unlinking a symlink at the lock path",
+    async () => {
+      const deadPid = await new Promise<number>((resolve, reject) => {
+        const child = execFile(process.execPath, ["-e", ""], (error) => {
+          if (error) {
+            reject(error);
+          } else if (typeof child.pid === "number") {
+            resolve(child.pid);
+          } else {
+            reject(new Error("expected child pid"));
+          }
+        });
+      });
+
+      const targetPath = join(directory, "dead-owner-target.json");
+      const targetPayload = JSON.stringify({ pid: deadPid, token: "dead-owner-token" });
+      await writeFile(targetPath, targetPayload, { mode: 0o600 });
+
+      const lockPath = `${storePath}.lock`;
+      await symlink(targetPath, lockPath);
+
+      const store = fileCooldownStore({ path: storePath, lockTimeoutMs: 80 });
+      const startedAt = performance.now();
+
+      await expect(
+        store.set(cooldown("blocked-by-symlink", Date.now() + 60_000)),
+      ).rejects.toThrow(/Timed out waiting for file lock after 80ms/);
+      expect(performance.now() - startedAt).toBeLessThan(2_000);
+      expect((await lstat(lockPath)).isSymbolicLink()).toBe(true);
+      await expect(readFile(targetPath, "utf8")).resolves.toBe(targetPayload);
+    },
+  );
 });

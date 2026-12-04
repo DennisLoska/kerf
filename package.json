@@ -47,7 +47,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint .",
     "test": "npm run build && vitest run",
-    "test:watch": "vitest",
+    "test:watch": "npm run build && vitest",
     "test:coverage": "npm run build && vitest run --coverage",
     "build": "tsc -p tsconfig.build.json",
     "prepublishOnly": "npm run typecheck && npm run lint && npm run test && npm run build"

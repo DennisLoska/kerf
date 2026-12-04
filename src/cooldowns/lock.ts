@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import { type FileHandle, lstat, mkdir, open, readFile, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -26,6 +27,8 @@ type LockReadResult =
 const MIN_RETRY_DELAY_MS = 10;
 const RETRY_JITTER_MS = 25;
 const RECLAIM_HASH_LENGTH = 16;
+const READ_LOCK_FLAGS =
+  constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
 
 function getErrorCode(error: unknown): string | undefined {
   if (typeof error === "object" && error !== null && "code" in error) {
@@ -123,8 +126,17 @@ async function createExclusiveMetadataFile(
 async function readLockSnapshot(filePath: string): Promise<LockReadResult> {
   let handle: FileHandle | undefined;
   try {
-    handle = await open(filePath, "r");
+    const linkStats = await lstat(filePath, { bigint: true });
+    if (!linkStats.isFile()) {
+      return { status: "invalid" };
+    }
+
+    handle = await open(filePath, READ_LOCK_FLAGS);
     const stats = await handle.stat({ bigint: true });
+    if (!stats.isFile()) {
+      return { status: "invalid" };
+    }
+
     const raw = await handle.readFile("utf8");
     const owner = parseLockMetadata(raw);
     if (!owner) {
@@ -158,6 +170,17 @@ function createReclaimGuardPath(lockPath: string, snapshot: LockSnapshot): strin
   return `${lockPath}.reclaim.${hash}`;
 }
 
+/**
+ * Attempts to clear a lock file whose recorded owner PID is no longer alive.
+ *
+ * Reclamation is serialized through an exclusive per-dead-lock guard file
+ * (`<lockPath>.reclaim.<hash>`). Foreign `.reclaim.<hash>` files are never
+ * unlinked automatically: breaking another process's guard would reintroduce
+ * check-then-unlink races against live locks or concurrent reclaimers. On lock
+ * timeout, the Router falls back to process-local protection; manual
+ * remediation if a reclaimer crashed mid-unlink is to remove the orphaned
+ * `*.lock.reclaim.*` file.
+ */
 async function tryClearDeadOwnerLock(lockPath: string): Promise<boolean> {
   const initial = await readLockSnapshot(lockPath);
   if (initial.status === "missing") {

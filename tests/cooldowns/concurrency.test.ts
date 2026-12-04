@@ -1,13 +1,60 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import type { Cooldown } from "../../src/types.js";
 
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+const tscBinPath = join(repoRoot, "node_modules", "typescript", "bin", "tsc");
 const workerPath = fileURLToPath(new URL("../fixtures/cooldown-worker.mjs", import.meta.url));
+const distCooldownFiles = [
+  join(repoRoot, "dist", "cooldowns", "file.js"),
+  join(repoRoot, "dist", "cooldowns", "lock.js"),
+];
+const sourceCooldownFiles = [
+  join(repoRoot, "src", "cooldowns", "file.ts"),
+  join(repoRoot, "src", "cooldowns", "lock.ts"),
+];
+
+async function isDistStale(): Promise<boolean> {
+  try {
+    const [distStats, sourceStats] = await Promise.all([
+      Promise.all(distCooldownFiles.map((filePath) => stat(filePath))),
+      Promise.all(sourceCooldownFiles.map((filePath) => stat(filePath))),
+    ]);
+    const oldestDistMtimeMs = Math.min(...distStats.map((entry) => entry.mtimeMs));
+    const newestSourceMtimeMs = Math.max(...sourceStats.map((entry) => entry.mtimeMs));
+    return oldestDistMtimeMs < newestSourceMtimeMs;
+  } catch {
+    return true;
+  }
+}
+
+function buildDist(): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      process.execPath,
+      [tscBinPath, "-p", "tsconfig.build.json"],
+      { cwd: repoRoot, timeout: 60_000 },
+      (error) => {
+        if (error) {
+          reject(error);
+        } else {
+          resolve();
+        }
+      },
+    );
+  });
+}
+
+beforeAll(async () => {
+  if (await isDistStale()) {
+    await buildDist();
+  }
+}, 60_000);
 
 interface CooldownSnapshot {
   version: number;
