@@ -1390,3 +1390,142 @@ describe("OpenAIChatTransport edge cases and abort paths", () => {
     recording.assertExhausted();
   });
 });
+
+describe("OpenCode Go MissingSessionID exact diagnostic at the Chat transport", () => {
+  const goRoute: Route = { provider: "opencode-go", model: "deepseek-v4.1-flash" };
+  const cacheRejection = {
+    type: "invalid_request_error",
+    param: "prompt_cache_key",
+    code: "unsupported_parameter",
+    message: "Unsupported parameter: prompt_cache_key",
+  };
+
+  function goSetup(
+    responses: readonly SyntheticResponse[],
+    providerKind: "opencode-go" | "openai-compatible" = "opencode-go",
+  ): { transport: OpenAIChatTransport; recording: RecordingFetch } {
+    const recording = createRecordingFetch(responses);
+    const transport = new OpenAIChatTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: recording.fetch,
+      providerKind,
+    });
+    return { transport, recording };
+  }
+
+  function goRequest(promptCacheKey?: string): TransportRequest {
+    return requestFor(
+      { messages: [{ role: "user", content: "hi" }], ...(promptCacheKey !== undefined ? { promptCacheKey } : {}) },
+      { route: goRoute },
+    );
+  }
+
+  async function completeError(transport: OpenAIChatTransport, request: TransportRequest): Promise<KerfError> {
+    const error = await transport.complete(request).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(KerfError);
+    return error as KerfError;
+  }
+
+  async function streamError(transport: OpenAIChatTransport, request: TransportRequest): Promise<KerfError> {
+    const error = await collect(transport.stream(request)).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(KerfError);
+    return error as KerfError;
+  }
+
+  it("keeps the exact top-level/one-level semantics: an identifier two levels deep in an HTTP 400 stays generic", async () => {
+    for (const key of ["type", "code"] as const) {
+      const body = { error: { error: { [key]: "MissingSessionID" } } };
+      const complete = goSetup([{ status: 400, json: body }]);
+      expect(await completeError(complete.transport, goRequest())).toMatchObject({ code: "invalid_request", status: 400 });
+      const stream = goSetup([{ status: 400, json: body }]);
+      expect(await streamError(stream.transport, goRequest())).toMatchObject({ code: "invalid_request", status: 400 });
+    }
+    // Positive controls at the top level and one level deep.
+    for (const body of [{ type: "MissingSessionID" }, { error: { code: "MissingSessionID" } }]) {
+      const { transport } = goSetup([{ status: 400, json: body }]);
+      expect(await completeError(transport, goRequest())).toMatchObject({ code: "configuration", status: 400 });
+    }
+  });
+
+  it("keeps an identifier two levels deep in a Chat SSE error event generic", async () => {
+    for (const frame of [
+      sseData({ error: { error: { type: "MissingSessionID" } } }),
+      `event: error\n${sseData({ error: { error: { code: "MissingSessionID" } } })}`,
+    ]) {
+      const { transport } = goSetup([{ sse: [frame] }]);
+      expect((await streamError(transport, goRequest())).code).toBe("internal");
+    }
+    const { transport } = goSetup([{ sse: [sseData({ error: { type: "MissingSessionID" } })] }]);
+    expect((await streamError(transport, goRequest())).code).toBe("configuration");
+  });
+
+  it("parses SSE payloads with escaped property names before deciding whether the SDK throws", async () => {
+    // `\u0065rror` decodes to `error`, so the SDK throws on this first event.
+    const escapedFirst = 'data: {"\\u0065rror":{"type":"overloaded","message":"x"}}\n\n';
+    const outerEnvelope = sseData({ type: "MissingSessionID", error: { message: "x" } });
+    const later = goSetup([{ sse: [escapedFirst, outerEnvelope] }]);
+    expect((await streamError(later.transport, goRequest())).code).toBe("internal");
+
+    const escapedEnvelope = 'data: {"type":"MissingSessionID","\\u0065rror":{"message":"x"}}\n\n';
+    const exact = goSetup([{ sse: [escapedEnvelope] }]);
+    expect((await streamError(exact.transport, goRequest())).code).toBe("configuration");
+  });
+
+  it("matches the SDK's per-line BOM normalization before considering later SSE errors", async () => {
+    const laterEnvelope = sseData({ type: "MissingSessionID", error: { message: "x" } });
+    for (const first of [
+      "\uFEFF" + sseData({ error: { type: "overloaded", message: "x" } }),
+      "\uFEFFevent: error\n" + sseData({ type: "overloaded", message: "x" }),
+    ]) {
+      const { transport } = goSetup([{ sse: [": prelude\n" + first + laterEnvelope] }]);
+      expect((await streamError(transport, goRequest())).code).toBe("internal");
+    }
+    const exact = goSetup([{ sse: [": prelude\n\uFEFF" + laterEnvelope] }]);
+    expect((await streamError(exact.transport, goRequest())).code).toBe("configuration");
+    const doubleBom = goSetup([{ sse: [
+      "\uFEFF\uFEFF" + sseData({ error: { type: "overloaded", message: "x" } }) + laterEnvelope,
+    ] }]);
+    expect((await streamError(doubleBom.transport, goRequest())).code).toBe("configuration");
+    const httpBom = goSetup([{ status: 400, text: "\uFEFF" + JSON.stringify({
+      type: "MissingSessionID", error: { message: "x" },
+    }), headers: { "content-type": "application/json" } }]);
+    expect(await completeError(httpBom.transport, goRequest())).toMatchObject({ code: "configuration", status: 400 });
+  });
+
+  it("reports the exact diagnostic before the prompt-cache compatibility retry (complete and stream)", async () => {
+    const body = { type: "MissingSessionID", error: cacheRejection };
+    const complete = goSetup([{ status: 400, json: body }]);
+    expect(await completeError(complete.transport, goRequest("cache-abc"))).toMatchObject({ code: "configuration", status: 400 });
+    expect(complete.recording.requests).toHaveLength(1);
+
+    const stream = goSetup([{ status: 400, json: body }]);
+    expect(await streamError(stream.transport, goRequest("cache-abc"))).toMatchObject({ code: "configuration", status: 400 });
+    expect(stream.recording.requests).toHaveLength(1);
+  });
+
+  it("keeps the generic prompt-cache compatibility retry for Go without the identifier and for other kinds", async () => {
+    const plain = goSetup([{ status: 400, json: { error: cacheRejection } }, completionResponse()]);
+    expect((await plain.transport.complete(goRequest("cache-abc"))).text).toBe("Hello");
+    expect(plain.recording.requests).toHaveLength(2);
+    expect(bodyOf(requestAt(plain.recording.requests, 1)).prompt_cache_key).toBeUndefined();
+
+    const twoDeep = goSetup([
+      { status: 400, json: { error: { ...cacheRejection, error: { type: "MissingSessionID" } } } },
+      completionResponse(),
+    ]);
+    expect((await twoDeep.transport.complete(goRequest("cache-abc"))).text).toBe("Hello");
+    expect(twoDeep.recording.requests).toHaveLength(2);
+
+    const otherKind = goSetup(
+      [{ status: 400, json: { type: "MissingSessionID", error: cacheRejection } }, sseResponse(streamChunk({ content: "ok" }, "stop"))],
+      "openai-compatible",
+    );
+    expect(textOf(await collect(otherKind.transport.stream(goRequest("cache-abc"))))).toBe("ok");
+    expect(otherKind.recording.requests).toHaveLength(2);
+
+    const goStream = goSetup([{ status: 400, json: { error: cacheRejection } }, sseResponse(streamChunk({ content: "ok" }, "stop"))]);
+    expect(textOf(await collect(goStream.transport.stream(goRequest("cache-abc"))))).toBe("ok");
+    expect(goStream.recording.requests).toHaveLength(2);
+  });
+});

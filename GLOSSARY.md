@@ -78,6 +78,10 @@ The key under which cooldown state is grouped and enforced, such as a provider, 
 
 _Considered_: Rate-limit bucket, cooldown key, quota partition.
 
+### Session
+
+The stable OpenCode Go client identifier. An explicit request Session overrides the Provider's configured Session, which overrides the opaque default shared by Go Providers for the lifetime of a Router. A Session is distinct from a Quota Scope and is not a mechanism for resetting quota.
+
 ### CooldownStore
 
 A persistence boundary for reading, recording, and listing active cooldowns across requests or processes.

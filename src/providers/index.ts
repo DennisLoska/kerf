@@ -11,6 +11,7 @@ import { DEFAULT_OPENAI_BASE_URL, openai } from "./openai.js";
 import {
   DEFAULT_OPENCODE_GO_ANTHROPIC_BASE_URL,
   DEFAULT_OPENCODE_GO_OPENAI_BASE_URL,
+  KERF_USER_AGENT,
   opencodeGo,
   resolveOpenCodeProtocol,
 } from "./opencode-go.js";
@@ -46,7 +47,18 @@ function nonEmpty(value: string | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-export function createRuntimeProvider(config: ProviderConfig): RuntimeProvider {
+export interface RuntimeProviderOptions {
+  /**
+   * Opaque OpenCode Go session owned by the enclosing Router lifetime. Used only
+   * when neither the request nor the provider config supplies a session.
+   */
+  readonly defaultSession?: string;
+}
+
+export function createRuntimeProvider(
+  config: ProviderConfig,
+  runtimeOptions?: RuntimeProviderOptions,
+): RuntimeProvider {
   const id = providerId(config);
 
   return {
@@ -125,9 +137,15 @@ export function createRuntimeProvider(config: ProviderConfig): RuntimeProvider {
           }
 
           const headers = mergeHeaders(config.headers);
-          const session = nonEmpty(options?.session) ?? nonEmpty(config.session);
+          const session =
+            nonEmpty(options?.session) ??
+            nonEmpty(config.session) ??
+            nonEmpty(runtimeOptions?.defaultSession);
           if (session !== undefined) {
             headers["x-opencode-session"] = session;
+          }
+          if (!Object.hasOwn(headers, "user-agent")) {
+            headers["user-agent"] = KERF_USER_AGENT;
           }
 
           if (protocol === "anthropic-messages") {
@@ -137,6 +155,7 @@ export function createRuntimeProvider(config: ProviderConfig): RuntimeProvider {
               ...(config.fetch !== undefined ? { fetch: config.fetch } : {}),
               ...(Object.keys(headers).length > 0 ? { headers } : {}),
               ...(config.models !== undefined ? { models: config.models } : {}),
+              providerKind: config.kind,
             });
           }
 
@@ -146,6 +165,7 @@ export function createRuntimeProvider(config: ProviderConfig): RuntimeProvider {
             ...(config.fetch !== undefined ? { fetch: config.fetch } : {}),
             ...(Object.keys(headers).length > 0 ? { headers } : {}),
             ...(config.models !== undefined ? { models: config.models } : {}),
+            providerKind: config.kind,
           });
         }
       }

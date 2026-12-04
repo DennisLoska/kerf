@@ -21,7 +21,8 @@ import type {
   TransportRequest,
   Usage,
 } from "../types.js";
-import { classifyHttpFailure } from "./http-errors.js";
+import { classifyHttpFailure, isOpenCodeGoMissingSession } from "./http-errors.js";
+import type { TransportProviderKind } from "./http-errors.js";
 import { parseSse } from "./sse.js";
 
 export interface AnthropicMessagesTransportOptions {
@@ -31,6 +32,8 @@ export interface AnthropicMessagesTransportOptions {
   fetch?: typeof globalThis.fetch;
   headers?: HeadersInit;
   models?: readonly ModelDefinition[];
+  /** Actual provider kind, enabling exact provider-specific error codes. */
+  providerKind?: TransportProviderKind;
 }
 
 const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
@@ -326,7 +329,12 @@ function mapTransportError(
 function classifyAnthropicSseError(
   errorType: string | undefined,
   route: Route,
+  payload: unknown,
+  providerKind: TransportProviderKind | undefined,
 ): KerfError {
+  if (providerKind === "opencode-go" && isOpenCodeGoMissingSession(payload)) {
+    return new KerfError("configuration", { route });
+  }
   const normalized = errorType?.trim().toLowerCase();
   switch (normalized) {
     case "rate_limit_error":
@@ -405,13 +413,16 @@ async function classifyResponseFailure(
   response: Response,
   route: Route | undefined,
   signal: AbortSignal,
+  providerKind: TransportProviderKind | undefined,
 ): Promise<KerfError> {
   const retryAfter = response.headers.get("retry-after");
   let providerCode: string | undefined;
   let parameter: string | undefined;
+  let errorPayload: unknown;
 
   try {
     const parsed: unknown = await response.json();
+    errorPayload = parsed;
     if (isRecord(parsed)) {
       const nestedError = isRecord(parsed.error) ? parsed.error : undefined;
       providerCode =
@@ -432,6 +443,8 @@ async function classifyResponseFailure(
     parameter,
     retryAfter,
     signal,
+    ...(providerKind !== undefined ? { providerKind } : {}),
+    errorPayload,
   });
 }
 
@@ -721,9 +734,11 @@ export class AnthropicMessagesTransport implements Transport {
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly defaultHeaders: Readonly<Record<string, string>>;
   private readonly modelsById: ReadonlyMap<string, ModelDefinition>;
+  private readonly providerKind: TransportProviderKind | undefined;
 
   constructor(options: AnthropicMessagesTransportOptions) {
     this.apiKey = options.apiKey;
+    this.providerKind = options.providerKind;
     this.baseURL = options.baseURL.replace(/\/+$/, "");
     this.anthropicVersion = options.anthropicVersion ?? DEFAULT_ANTHROPIC_VERSION;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
@@ -903,7 +918,7 @@ export class AnthropicMessagesTransport implements Transport {
     await rejectIfRedirect(response, route);
 
     if (!response.ok) {
-      throw await classifyResponseFailure(response, route, signal);
+      throw await classifyResponseFailure(response, route, signal, this.providerKind);
     }
 
     const payload = await readJsonResponse(response, route, signal);
@@ -940,7 +955,7 @@ export class AnthropicMessagesTransport implements Transport {
     await rejectIfRedirect(response, route);
 
     if (!response.ok) {
-      throw await classifyResponseFailure(response, route, signal);
+      throw await classifyResponseFailure(response, route, signal, this.providerKind);
     }
 
     if (response.body === null) {
@@ -992,7 +1007,7 @@ export class AnthropicMessagesTransport implements Transport {
           const errorRecord = isRecord(payload.error) ? payload.error : undefined;
           const errorType =
             nonEmptyString(errorRecord?.type) ?? nonEmptyString(errorRecord?.code);
-          throw classifyAnthropicSseError(errorType, routeCopy);
+          throw classifyAnthropicSseError(errorType, routeCopy, payload, this.providerKind);
         }
 
         if (eventType === "ping") {
@@ -1205,7 +1220,7 @@ export class AnthropicMessagesTransport implements Transport {
     await rejectIfRedirect(response, undefined);
 
     if (!response.ok) {
-      throw await classifyResponseFailure(response, undefined, options.signal);
+      throw await classifyResponseFailure(response, undefined, options.signal, this.providerKind);
     }
 
     const payload = await readJsonResponse(response, undefined, options.signal);

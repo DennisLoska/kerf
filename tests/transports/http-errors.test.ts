@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { KerfError } from "../../src/errors.js";
-import { classifyHttpFailure } from "../../src/transports/http-errors.js";
+import { classifyHttpFailure, isOpenCodeGoMissingSession } from "../../src/transports/http-errors.js";
 import type { Route } from "../../src/types.js";
 
 const route: Route = { provider: "openai", model: "gpt-4.1" };
@@ -194,5 +194,55 @@ describe("classifyHttpFailure", () => {
         providerCode: "content_policy_violation",
       }).code,
     ).toBe("policy");
+  });
+});
+
+describe("OpenCode Go MissingSessionID classification", () => {
+  const goRoute: Route = { provider: "opencode-go", model: "deepseek-v4.1-flash" };
+  const nested = { type: "error", error: { type: "MissingSessionID", message: "m" } };
+
+  it("recognizes only the exact identifier in type or code, top-level or nested", () => {
+    expect(isOpenCodeGoMissingSession(nested)).toBe(true);
+    expect(isOpenCodeGoMissingSession({ error: { code: "MissingSessionID" } })).toBe(true);
+    expect(isOpenCodeGoMissingSession({ type: "MissingSessionID" })).toBe(true);
+    expect(isOpenCodeGoMissingSession({ code: "MissingSessionID" })).toBe(true);
+    for (const payload of [
+      undefined,
+      null,
+      "MissingSessionID",
+      { message: "MissingSessionID" },
+      { error: { message: "MissingSessionID" } },
+      { error: { name: "MissingSessionID" } },
+      { error: "MissingSessionID" },
+      { type: "missingsessionid" },
+      { error: { type: "MissingSessionID " } },
+      { error: { error: { type: "MissingSessionID" } } },
+    ]) {
+      expect(isOpenCodeGoMissingSession(payload)).toBe(false);
+    }
+  });
+
+  it("maps to route-local configuration only for the actual Go kind at HTTP 400", () => {
+    const error = classifyHttpFailure({ route: goRoute, status: 400, providerKind: "opencode-go", errorPayload: nested, providerCode: "MissingSessionID" });
+    expect(error.code).toBe("configuration");
+    expect(error.status).toBe(400);
+    expect(error.route).toEqual(goRoute);
+  });
+
+  it("keeps generic semantics for other kinds, statuses and missing kind", () => {
+    for (const providerKind of [undefined, "openai", "anthropic", "openai-compatible", "custom"] as const) {
+      expect(classifyHttpFailure({ route: goRoute, status: 400, ...(providerKind !== undefined ? { providerKind } : {}), errorPayload: nested, providerCode: "MissingSessionID" }).code).toBe("invalid_request");
+    }
+    expect(classifyHttpFailure({ route: goRoute, status: 422, providerKind: "opencode-go", errorPayload: nested }).code).toBe("invalid_request");
+    expect(classifyHttpFailure({ route: goRoute, status: 401, providerKind: "opencode-go", errorPayload: nested }).code).toBe("auth");
+    expect(classifyHttpFailure({ route: goRoute, status: 429, providerKind: "opencode-go", errorPayload: nested, retryAfter: "2" })).toMatchObject({ code: "rate_limited", retryAfterMs: 2_000 });
+    expect(classifyHttpFailure({ route: goRoute, providerKind: "opencode-go", errorPayload: nested }).code).toBe("internal");
+  });
+
+  it("maps a status-less in-stream Go error event and leaves cancellation first", () => {
+    expect(classifyHttpFailure({ route: goRoute, providerKind: "opencode-go", errorPayload: nested, streamEvent: true }).code).toBe("configuration");
+    const controller = new AbortController();
+    controller.abort();
+    expect(classifyHttpFailure({ route: goRoute, status: 400, providerKind: "opencode-go", errorPayload: nested, signal: controller.signal }).code).toBe("aborted");
   });
 });

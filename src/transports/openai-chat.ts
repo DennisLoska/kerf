@@ -49,7 +49,12 @@ import type {
   Usage,
 } from "../types.js";
 import { chatCapabilities } from "./capabilities.js";
-import { classifyHttpFailure } from "./http-errors.js";
+import { classifyHttpFailure, hasOpenCodeGoMissingSessionIdentifier } from "./http-errors.js";
+import type { TransportProviderKind } from "./http-errors.js";
+import {
+  hasOpenCodeGoMissingSessionEnvelope,
+  withOpenCodeGoEnvelopeInspection,
+} from "./opencode-go-envelope.js";
 
 export interface OpenAIChatTransportOptions {
   apiKey: string;
@@ -57,6 +62,8 @@ export interface OpenAIChatTransportOptions {
   fetch?: typeof globalThis.fetch;
   headers?: HeadersInit;
   models?: readonly ModelDefinition[];
+  /** Actual provider kind, enabling exact provider-specific error codes. */
+  providerKind?: TransportProviderKind;
 }
 
 const TRANSPORT_BLOCKED_HEADERS = new Set(["authorization", "x-api-key", "api-key", "__proto__"]);
@@ -458,7 +465,33 @@ function isAbortLikeError(error: unknown): boolean {
   return false;
 }
 
-function isPromptCacheKeyRejection(error: unknown, signal: AbortSignal): boolean {
+const OPENCODE_GO_MISSING_SESSION_PAYLOAD = Object.freeze({ type: "MissingSessionID" });
+
+/**
+ * Exact Go MissingSessionID payload for an SDK error, else undefined. The SDK
+ * keeps only `body.error` (or an `event: error` payload without one), so the
+ * kept object's own top level is the original top level or one level deep; it
+ * is never searched further. The fetch-boundary mark covers an exact top-level
+ * identifier the SDK dropped beside nested details.
+ */
+function openCodeGoMissingSessionPayload(
+  error: APIError,
+  providerKind: TransportProviderKind | undefined,
+): unknown {
+  if (providerKind !== "opencode-go") {
+    return undefined;
+  }
+  return hasOpenCodeGoMissingSessionEnvelope(error.headers) ||
+    hasOpenCodeGoMissingSessionIdentifier(error.error)
+    ? OPENCODE_GO_MISSING_SESSION_PAYLOAD
+    : undefined;
+}
+
+function isPromptCacheKeyRejection(
+  error: unknown,
+  signal: AbortSignal,
+  providerKind: TransportProviderKind | undefined,
+): boolean {
   if (signal.aborted || !(error instanceof APIError)) {
     return false;
   }
@@ -469,11 +502,14 @@ function isPromptCacheKeyRejection(error: unknown, signal: AbortSignal): boolean
   if (param !== "prompt_cache_key") {
     return false;
   }
+  // The exact Go diagnostic takes precedence, so it is reported without a retry.
   const classified = classifyHttpFailure({
     status: error.status,
     providerCode: extractApiErrorCode(error),
     parameter: param,
     signal,
+    ...(providerKind !== undefined ? { providerKind } : {}),
+    errorPayload: openCodeGoMissingSessionPayload(error, providerKind),
   });
   return classified.code === "unsupported_capability";
 }
@@ -482,6 +518,7 @@ function mapTransportError(
   error: unknown,
   route: Route | undefined,
   signal: AbortSignal,
+  providerKind?: TransportProviderKind,
 ): KerfError {
   if (error instanceof KerfError) {
     if (error.route !== undefined || route === undefined) {
@@ -527,6 +564,11 @@ function mapTransportError(
       parameter,
       retryAfter,
       signal,
+      ...(providerKind !== undefined ? { providerKind } : {}),
+      // Only the exact Go identifier is passed on; status is absent only for
+      // in-stream error events.
+      errorPayload: openCodeGoMissingSessionPayload(error, providerKind),
+      streamEvent: status === undefined,
     });
   }
 
@@ -591,8 +633,10 @@ function createIsolatedOpenAIClient(options: ClientOptions, apiKey: string): Ope
 export class OpenAIChatTransport implements Transport {
   private readonly client: OpenAI;
   private readonly modelsById: ReadonlyMap<string, ModelDefinition>;
+  private readonly providerKind: TransportProviderKind | undefined;
 
   constructor(options: OpenAIChatTransportOptions) {
+    this.providerKind = options.providerKind;
     const defaultHeaders = sanitizeHeaders(options.headers, TRANSPORT_BLOCKED_HEADERS);
     this.modelsById = new Map(
       (options.models ?? []).map((model) => [model.id, snapshotModel(model)]),
@@ -602,7 +646,11 @@ export class OpenAIChatTransport implements Transport {
       {
         apiKey: options.apiKey,
         baseURL: options.baseURL,
-        ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+        ...(options.providerKind === "opencode-go"
+          ? { fetch: withOpenCodeGoEnvelopeInspection(options.fetch) }
+          : options.fetch !== undefined
+            ? { fetch: options.fetch }
+            : {}),
         maxRetries: 0,
         dangerouslyAllowBrowser: false,
         organization: null,
@@ -756,18 +804,18 @@ export class OpenAIChatTransport implements Transport {
       const response = await this.client.chat.completions.create(nonStreamingParams, options);
       return this.normalizeCompletion(response, route, request.reasoning ?? "preserve");
     } catch (error) {
-      if (sentPromptCacheKey && isPromptCacheKeyRejection(error, signal)) {
+      if (sentPromptCacheKey && isPromptCacheKeyRejection(error, signal, this.providerKind)) {
         const retryBuild = this.buildBaseParams(route, request, false);
         const retryParams: ChatCompletionCreateParamsNonStreaming = retryBuild.params;
         try {
           const retryResponse = await this.client.chat.completions.create(retryParams, options);
           return this.normalizeCompletion(retryResponse, route, request.reasoning ?? "preserve");
         } catch (retryError) {
-          throw mapTransportError(retryError, route, signal);
+          throw mapTransportError(retryError, route, signal, this.providerKind);
         }
       }
 
-      throw mapTransportError(error, route, signal);
+      throw mapTransportError(error, route, signal, this.providerKind);
     }
   }
 
@@ -789,7 +837,7 @@ export class OpenAIChatTransport implements Transport {
     try {
       sdkStream = await this.client.chat.completions.create(streamingParams, options);
     } catch (error) {
-      if (sentPromptCacheKey && isPromptCacheKeyRejection(error, signal)) {
+      if (sentPromptCacheKey && isPromptCacheKeyRejection(error, signal, this.providerKind)) {
         const retryBuild = this.buildBaseParams(route, request, false);
         const retryParams: ChatCompletionCreateParamsStreaming = {
           ...retryBuild.params,
@@ -799,10 +847,10 @@ export class OpenAIChatTransport implements Transport {
         try {
           sdkStream = await this.client.chat.completions.create(retryParams, options);
         } catch (retryError) {
-          throw mapTransportError(retryError, route, signal);
+          throw mapTransportError(retryError, route, signal, this.providerKind);
         }
       } else {
-        throw mapTransportError(error, route, signal);
+        throw mapTransportError(error, route, signal, this.providerKind);
       }
     }
 
@@ -906,7 +954,7 @@ export class OpenAIChatTransport implements Transport {
         ...(usage !== undefined ? { usage } : {}),
       };
     } catch (error) {
-      throw mapTransportError(error, routeCopy, signal);
+      throw mapTransportError(error, routeCopy, signal, this.providerKind);
     } finally {
       if (!completed && !sdkStream.controller.signal.aborted) {
         sdkStream.controller.abort();
@@ -939,7 +987,7 @@ export class OpenAIChatTransport implements Transport {
       }
       return models;
     } catch (error) {
-      throw mapTransportError(error, undefined, options.signal);
+      throw mapTransportError(error, undefined, options.signal, this.providerKind);
     }
   }
 
