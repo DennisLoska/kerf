@@ -1,0 +1,746 @@
+import { describe, expect, it } from "vitest";
+
+import { KerfError } from "../../src/errors.js";
+import { OpenAIChatTransport } from "../../src/transports/openai-chat.js";
+import type {
+  CompletionRequest,
+  ContentPart,
+  ModelDefinition,
+  Route,
+  StreamEvent,
+  ToolChoice,
+  TransportRequest,
+} from "../../src/types.js";
+import { createRecordingFetch, sseData } from "../helpers/fetch.js";
+import type { RecordedRequest, RecordingFetch, SyntheticResponse } from "../helpers/fetch.js";
+
+const API_KEY = "synthetic-key";
+const BASE_URL = "https://provider.invalid/v1";
+
+const route: Route = { provider: "openai", model: "gpt-4.1" };
+
+const THINK_OPEN = "<think>";
+const THINK_CLOSE = "</think>";
+const INLINE_REASONING = `before${THINK_OPEN}hidden${THINK_CLOSE}after`;
+
+function setup(responses: readonly SyntheticResponse[]): {
+  transport: OpenAIChatTransport;
+  recording: RecordingFetch;
+} {
+  const recording = createRecordingFetch(responses);
+  const transport = new OpenAIChatTransport({
+    apiKey: API_KEY,
+    baseURL: BASE_URL,
+    fetch: recording.fetch,
+  });
+  return { transport, recording };
+}
+
+function requestFor(
+  request: CompletionRequest,
+  options: {
+    route?: Route;
+    signal?: AbortSignal;
+    headers?: Readonly<Record<string, string>>;
+  } = {},
+): TransportRequest {
+  return {
+    route: options.route ?? route,
+    request,
+    signal: options.signal ?? new AbortController().signal,
+    headers: options.headers ?? {},
+  };
+}
+
+function requestAt(requests: readonly RecordedRequest[], index: number): RecordedRequest {
+  const request = requests[index];
+  if (request === undefined) {
+    throw new Error(`missing recorded request at index ${index}`);
+  }
+  return request;
+}
+
+function bodyOf(request: RecordedRequest): Record<string, unknown> {
+  if (typeof request.body !== "object" || request.body === null) {
+    throw new Error(`request body was not a JSON object: ${request.rawBody ?? "<empty>"}`);
+  }
+  return request.body as Record<string, unknown>;
+}
+
+function pathOf(request: RecordedRequest): string {
+  return new URL(request.url).pathname;
+}
+
+function messagesOf(body: Record<string, unknown>): readonly Record<string, unknown>[] {
+  const messages = body.messages;
+  if (!Array.isArray(messages)) {
+    throw new Error("request body has no messages array");
+  }
+  return messages as readonly Record<string, unknown>[];
+}
+
+function completionResponse(): SyntheticResponse {
+  return {
+    json: {
+      id: "chatcmpl-test",
+      object: "chat.completion",
+      created: 1,
+      model: "gpt-4.1",
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: "Hello" },
+          finish_reason: "stop",
+        },
+      ],
+      usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+    },
+  };
+}
+
+function streamChunk(
+  delta: Record<string, unknown>,
+  finishReason: string | null = null,
+): Record<string, unknown> {
+  return {
+    id: "chatcmpl-stream",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "gpt-4.1",
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  };
+}
+
+function usageChunk(): Record<string, unknown> {
+  return {
+    id: "chatcmpl-stream",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "gpt-4.1",
+    choices: [],
+    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+  };
+}
+
+function sseResponse(...payloads: readonly unknown[]): SyntheticResponse {
+  return { sse: [...payloads.map((payload) => sseData(payload)), sseData("[DONE]")] };
+}
+
+async function collect(events: AsyncIterable<StreamEvent>): Promise<StreamEvent[]> {
+  const collected: StreamEvent[] = [];
+  for await (const event of events) {
+    collected.push(event);
+  }
+  return collected;
+}
+
+function textOf(events: readonly StreamEvent[]): string {
+  return events
+    .flatMap((event) => (event.type === "text-delta" ? [event.text] : []))
+    .join("");
+}
+
+function reasoningOf(events: readonly StreamEvent[]): string {
+  return events
+    .flatMap((event) => (event.type === "reasoning-delta" ? [event.text] : []))
+    .join("");
+}
+
+function toolCallsOf(events: readonly StreamEvent[]): readonly unknown[] {
+  return events.flatMap((event) => (event.type === "tool-call" ? [event.toolCall] : []));
+}
+
+describe("OpenAIChatTransport.complete", () => {
+  it("sends exactly one POST and normalizes a basic completion", async () => {
+    const { transport, recording } = setup([completionResponse()]);
+
+    const result = await transport.complete(
+      requestFor({
+        messages: [{ role: "user", content: "Hello" }],
+        maxTokens: 64,
+        temperature: 0.2,
+      }),
+    );
+
+    expect(recording.requests).toHaveLength(1);
+    const request = requestAt(recording.requests, 0);
+    expect(request.method).toBe("POST");
+    expect(pathOf(request)).toBe("/v1/chat/completions");
+    expect(bodyOf(request).model).toBe("gpt-4.1");
+
+    expect(result.route).toEqual(route);
+    expect(result.text).toBe("Hello");
+    expect(result.toolCalls).toEqual([]);
+    expect(result.finishReason).toBe("stop");
+    expect(result.usage).toEqual({ inputTokens: 3, outputTokens: 2, totalTokens: 5 });
+    recording.assertExhausted();
+  });
+
+  it("uses the transport API key and ignores incoming credential headers", async () => {
+    const { transport, recording } = setup([completionResponse()]);
+
+    await transport.complete(
+      requestFor(
+        { messages: [{ role: "user", content: "hi" }] },
+        {
+          headers: {
+            authorization: "Bearer attacker",
+            "x-api-key": "attacker",
+          },
+        },
+      ),
+    );
+
+    const headers = requestAt(recording.requests, 0).headers;
+    expect(headers.authorization).toBe(`Bearer ${API_KEY}`);
+    expect(headers["x-api-key"]).toBeUndefined();
+  });
+
+  it.each([
+    { model: "gpt-6-luna", tokenField: "max_completion_tokens", sendsTemperature: false },
+    { model: "gpt-4.1", tokenField: "max_tokens", sendsTemperature: true },
+  ] as const)(
+    "maps token and temperature options for $model",
+    async ({ model, tokenField, sendsTemperature }) => {
+      const { transport, recording } = setup([completionResponse()]);
+
+      await transport.complete(
+        requestFor(
+          {
+            messages: [{ role: "user", content: "hi" }],
+            maxTokens: 128,
+            temperature: 0.5,
+          },
+          { route: { provider: "openai", model } },
+        ),
+      );
+
+      const body = bodyOf(requestAt(recording.requests, 0));
+      expect(body[tokenField]).toBe(128);
+
+      const otherTokenField =
+        tokenField === "max_tokens" ? "max_completion_tokens" : "max_tokens";
+      expect(body[otherTokenField]).toBeUndefined();
+
+      if (sendsTemperature) {
+        expect(body.temperature).toBe(0.5);
+      } else {
+        expect(body.temperature).toBeUndefined();
+      }
+    },
+  );
+
+  it("forwards prompt_cache_key for capable models", async () => {
+    const { transport, recording } = setup([completionResponse()]);
+
+    await transport.complete(
+      requestFor({
+        messages: [{ role: "user", content: "hi" }],
+        promptCacheKey: "cache-abc",
+      }),
+    );
+
+    expect(bodyOf(requestAt(recording.requests, 0)).prompt_cache_key).toBe("cache-abc");
+  });
+
+  it("retries once without prompt_cache_key when the provider rejects that parameter", async () => {
+    const { transport, recording } = setup([
+      {
+        status: 400,
+        json: {
+          error: {
+            message: "Unsupported parameter: prompt_cache_key",
+            type: "invalid_request_error",
+            param: "prompt_cache_key",
+            code: "unsupported_parameter",
+          },
+        },
+      },
+      completionResponse(),
+    ]);
+
+    const result = await transport.complete(
+      requestFor({
+        messages: [{ role: "user", content: "hi" }],
+        promptCacheKey: "cache-abc",
+      }),
+    );
+
+    expect(recording.requests).toHaveLength(2);
+    expect(bodyOf(requestAt(recording.requests, 0)).prompt_cache_key).toBe("cache-abc");
+    expect(bodyOf(requestAt(recording.requests, 1)).prompt_cache_key).toBeUndefined();
+    expect(result.text).toBe("Hello");
+    recording.assertExhausted();
+  });
+
+  it("does not retry a generic HTTP 400", async () => {
+    const { transport, recording } = setup([
+      {
+        status: 400,
+        json: {
+          error: {
+            message: "Bad request",
+            type: "invalid_request_error",
+            param: "messages",
+            code: "invalid_value",
+          },
+        },
+      },
+    ]);
+
+    const error = await transport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("invalid_request");
+    expect(recording.requests).toHaveLength(1);
+  });
+
+  it("translates tools and every tool choice variant", async () => {
+    const weatherTool = {
+      name: "get_weather",
+      description: "Get the weather",
+      inputSchema: {
+        type: "object",
+        properties: { city: { type: "string" } },
+        required: ["city"],
+      },
+      strict: true,
+    } as const;
+
+    const cases: readonly { choice: ToolChoice; expected: unknown }[] = [
+      { choice: "auto", expected: "auto" },
+      { choice: "none", expected: "none" },
+      { choice: "required", expected: "required" },
+      {
+        choice: { name: "get_weather" },
+        expected: { type: "function", function: { name: "get_weather" } },
+      },
+    ];
+
+    for (const { choice, expected } of cases) {
+      const { transport, recording } = setup([completionResponse()]);
+
+      await transport.complete(
+        requestFor({
+          messages: [{ role: "user", content: "hi" }],
+          tools: [weatherTool],
+          toolChoice: choice,
+        }),
+      );
+
+      const body = bodyOf(requestAt(recording.requests, 0));
+      expect(body.tools, JSON.stringify(choice)).toEqual([
+        {
+          type: "function",
+          function: {
+            name: "get_weather",
+            description: "Get the weather",
+            parameters: weatherTool.inputSchema,
+            strict: true,
+          },
+        },
+      ]);
+      expect(body.tool_choice, JSON.stringify(choice)).toEqual(expected);
+    }
+  });
+
+  it("serializes assistant tool calls and tool results across turns", async () => {
+    const { transport, recording } = setup([completionResponse()]);
+
+    await transport.complete(
+      requestFor({
+        messages: [
+          { role: "user", content: "What is the weather in Paris?" },
+          {
+            role: "assistant",
+            toolCalls: [
+              { id: "call_1", name: "get_weather", arguments: '{"city":"Paris"}' },
+            ],
+          },
+          { role: "tool", toolCallId: "call_1", content: "sunny" },
+        ],
+      }),
+    );
+
+    const messages = messagesOf(bodyOf(requestAt(recording.requests, 0)));
+
+    expect(messages[1]).toMatchObject({
+      role: "assistant",
+      tool_calls: [
+        {
+          id: "call_1",
+          type: "function",
+          function: { name: "get_weather", arguments: '{"city":"Paris"}' },
+        },
+      ],
+    });
+    expect(messages[1]?.content ?? null).toBeNull();
+    expect(messages[2]).toEqual({ role: "tool", tool_call_id: "call_1", content: "sunny" });
+  });
+
+  it("maps URL and base64 images to image_url content", async () => {
+    const content: readonly ContentPart[] = [
+      { type: "text", text: "look" },
+      { type: "image", source: { type: "url", url: "https://img.invalid/a.png" } },
+      { type: "image", source: { type: "base64", data: "AAA" }, mediaType: "image/png" },
+    ];
+    const { transport, recording } = setup([completionResponse()]);
+
+    await transport.complete(
+      requestFor({ messages: [{ role: "user", content }] }),
+    );
+
+    const messages = messagesOf(bodyOf(requestAt(recording.requests, 0)));
+    expect(messages[0]?.content).toEqual([
+      { type: "text", text: "look" },
+      { type: "image_url", image_url: { url: "https://img.invalid/a.png" } },
+      { type: "image_url", image_url: { url: "data:image/png;base64,AAA" } },
+    ]);
+  });
+
+  it("maps base64 and URL files to file content parts", async () => {
+    const content: readonly ContentPart[] = [
+      {
+        type: "file",
+        source: { type: "base64", data: "JVBERi0=" },
+        mediaType: "application/pdf",
+        filename: "doc.pdf",
+      },
+      {
+        type: "file",
+        source: { type: "url", url: "https://files.invalid/doc.pdf" },
+        mediaType: "application/pdf",
+        filename: "remote.pdf",
+      },
+    ];
+    const { transport, recording } = setup([completionResponse()]);
+
+    await transport.complete(
+      requestFor({ messages: [{ role: "user", content }] }),
+    );
+
+    const messages = messagesOf(bodyOf(requestAt(recording.requests, 0)));
+    const parts = messages[0]?.content as readonly Record<string, unknown>[];
+
+    expect(parts[0]).toEqual({
+      type: "file",
+      file: { filename: "doc.pdf", file_data: "data:application/pdf;base64,JVBERi0=" },
+    });
+    expect(parts[1]?.type).toBe("file");
+    expect(parts[1]?.file).toBeDefined();
+  });
+
+  it("maps a json_object response format", async () => {
+    const { transport, recording } = setup([completionResponse()]);
+
+    await transport.complete(
+      requestFor({
+        messages: [{ role: "user", content: "hi" }],
+        responseFormat: { type: "json_object" },
+      }),
+    );
+
+    expect(bodyOf(requestAt(recording.requests, 0)).response_format).toEqual({
+      type: "json_object",
+    });
+  });
+
+  it("maps a named json_schema response format", async () => {
+    const schema = { type: "object", properties: { name: { type: "string" } } };
+    const { transport, recording } = setup([completionResponse()]);
+
+    await transport.complete(
+      requestFor({
+        messages: [{ role: "user", content: "hi" }],
+        responseFormat: { type: "json_schema", name: "person", schema, strict: true },
+      }),
+    );
+
+    expect(bodyOf(requestAt(recording.requests, 0)).response_format).toEqual({
+      type: "json_schema",
+      json_schema: { name: "person", schema, strict: true },
+    });
+  });
+
+  it("normalizes cached and reasoning token counts", async () => {
+    const { transport } = setup([
+      {
+        json: {
+          id: "chatcmpl-usage",
+          object: "chat.completion",
+          created: 1,
+          model: "gpt-4.1",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "Hello" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+            prompt_tokens_details: { cached_tokens: 4 },
+            completion_tokens_details: { reasoning_tokens: 2 },
+          },
+        },
+      },
+    ]);
+
+    const result = await transport.complete(
+      requestFor({ messages: [{ role: "user", content: "hi" }] }),
+    );
+
+    expect(result.usage).toEqual({
+      inputTokens: 10,
+      outputTokens: 5,
+      totalTokens: 15,
+      cachedInputTokens: 4,
+      reasoningTokens: 2,
+    });
+  });
+});
+
+describe("OpenAIChatTransport.stream", () => {
+  it("streams text deltas and one finish with usage from a trailing chunk", async () => {
+    const { transport, recording } = setup([
+      sseResponse(
+        streamChunk({ role: "assistant", content: "Hel" }),
+        streamChunk({ content: "lo" }),
+        streamChunk({}, "stop"),
+        usageChunk(),
+      ),
+    ]);
+
+    const events = await collect(
+      transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    );
+
+    expect(events[0]).toEqual({ type: "start", route });
+    expect(textOf(events)).toBe("Hello");
+
+    const finishes = events.filter((event) => event.type === "finish");
+    expect(finishes).toHaveLength(1);
+    expect(finishes[0]).toEqual({
+      type: "finish",
+      route,
+      reason: "stop",
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+    });
+
+    const body = bodyOf(requestAt(recording.requests, 0));
+    expect(body.stream).toBe(true);
+    expect(body.stream_options).toEqual({ include_usage: true });
+    recording.assertExhausted();
+  });
+
+  it("strips inline and dedicated reasoning in strip mode", async () => {
+    const { transport } = setup([
+      sseResponse(
+        streamChunk({ content: INLINE_REASONING }),
+        streamChunk({ reasoning_content: "private" }),
+        streamChunk({}, "stop"),
+        usageChunk(),
+      ),
+    ]);
+
+    const events = await collect(
+      transport.stream(
+        requestFor({
+          messages: [{ role: "user", content: "hi" }],
+          reasoning: "strip",
+        }),
+      ),
+    );
+
+    expect(textOf(events)).toBe("beforeafter");
+    expect(reasoningOf(events)).toBe("");
+    expect(textOf(events)).not.toContain("hidden");
+    expect(textOf(events)).not.toContain("private");
+  });
+
+  it("preserves inline reasoning text and emits dedicated reasoning in preserve mode", async () => {
+    const { transport } = setup([
+      sseResponse(
+        streamChunk({ content: INLINE_REASONING }),
+        streamChunk({ reasoning_content: "private" }),
+        streamChunk({}, "stop"),
+        usageChunk(),
+      ),
+    ]);
+
+    const events = await collect(
+      transport.stream(
+        requestFor({
+          messages: [{ role: "user", content: "hi" }],
+          reasoning: "preserve",
+        }),
+      ),
+    );
+
+    expect(textOf(events)).toBe(INLINE_REASONING);
+    expect(reasoningOf(events)).toBe("private");
+  });
+
+  it("streams tool-call deltas and assembles the final tool call", async () => {
+    const { transport } = setup([
+      sseResponse(
+        streamChunk({
+          role: "assistant",
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_1",
+              type: "function",
+              function: { name: "get_weather", arguments: '{"city":' },
+            },
+          ],
+        }),
+        streamChunk({
+          tool_calls: [{ index: 0, function: { arguments: '"Paris"}' } }],
+        }),
+        streamChunk({}, "tool_calls"),
+        usageChunk(),
+      ),
+    ]);
+
+    const events = await collect(
+      transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    );
+
+    const deltas = events.filter(
+      (event): event is Extract<StreamEvent, { type: "tool-call-delta" }> =>
+        event.type === "tool-call-delta",
+    );
+    expect(deltas.length).toBeGreaterThanOrEqual(2);
+    expect(deltas[0]).toMatchObject({ index: 0, id: "call_1", name: "get_weather" });
+    expect(deltas[1]?.argumentsDelta).toBe('"Paris"}');
+
+    expect(toolCallsOf(events)).toEqual([
+      { id: "call_1", name: "get_weather", arguments: '{"city":"Paris"}' },
+    ]);
+
+    const finishes = events.filter((event) => event.type === "finish");
+    expect(finishes).toHaveLength(1);
+    expect(finishes[0]).toMatchObject({ type: "finish", reason: "tool_calls" });
+  });
+
+  it("forwards the caller abort signal and rejects with an aborted KerfError", async () => {
+    const { transport, recording } = setup([{ pending: true }]);
+    const controller = new AbortController();
+
+    const pending = transport
+      .complete(
+        requestFor({ messages: [{ role: "user", content: "hi" }] }, {
+          signal: controller.signal,
+        }),
+      )
+      .catch((caught: unknown) => caught);
+
+    await recording.waitForRequests(1);
+    controller.abort();
+
+    const error = await pending;
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("aborted");
+    expect(requestAt(recording.requests, 0).signal?.aborted).toBe(true);
+  });
+});
+
+describe("OpenAIChatTransport catalog and health", () => {
+  it("lists models through GET /v1/models", async () => {
+    const { transport, recording } = setup([
+      {
+        json: {
+          object: "list",
+          data: [
+            { id: "gpt-4.1", object: "model", created: 1, owned_by: "openai" },
+            { id: "gpt-6-luna", object: "model", created: 1, owned_by: "openai" },
+          ],
+        },
+      },
+    ]);
+
+    const models = await transport.listModels({ signal: new AbortController().signal });
+
+    expect(recording.requests).toHaveLength(1);
+    const request = requestAt(recording.requests, 0);
+    expect(request.method).toBe("GET");
+    expect(pathOf(request)).toBe("/v1/models");
+    expect(models.map((model: ModelDefinition) => model.id)).toEqual(["gpt-4.1", "gpt-6-luna"]);
+  });
+
+  it("probes readiness through GET /v1/models without generating", async () => {
+    const { transport, recording } = setup([
+      {
+        json: {
+          object: "list",
+          data: [{ id: "gpt-4.1", object: "model", created: 1, owned_by: "openai" }],
+        },
+      },
+    ]);
+
+    const health = await transport.probe({ signal: new AbortController().signal });
+
+    expect(health).toBe("ready");
+    expect(recording.requests).toHaveLength(1);
+    expect(pathOf(requestAt(recording.requests, 0))).toBe("/v1/models");
+  });
+
+  it("reports unreachable when the probe fails", async () => {
+    const { transport, recording } = setup([
+      {
+        status: 503,
+        json: { error: { message: "unavailable", type: "server_error" } },
+      },
+    ]);
+
+    const health = await transport.probe({ signal: new AbortController().signal });
+
+    expect(health).toBe("unreachable");
+    expect(recording.requests).toHaveLength(1);
+  });
+});
+
+describe("OpenAIChatTransport retry policy", () => {
+  it("makes exactly one request for HTTP 429 and preserves retryAfterMs", async () => {
+    const { transport, recording } = setup([
+      {
+        status: 429,
+        headers: { "retry-after": "2" },
+        json: { error: { message: "slow down", type: "rate_limit_error" } },
+      },
+    ]);
+
+    const error = await transport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("rate_limited");
+    expect((error as KerfError).retryAfterMs).toBe(2_000);
+    expect(recording.requests).toHaveLength(1);
+  });
+
+  it("makes exactly one request for HTTP 503 and preserves retryAfterMs", async () => {
+    const { transport, recording } = setup([
+      {
+        status: 503,
+        headers: { "retry-after": "5" },
+        json: { error: { message: "unavailable", type: "server_error" } },
+      },
+    ]);
+
+    const error = await transport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("provider_unavailable");
+    expect((error as KerfError).retryAfterMs).toBe(5_000);
+    expect(recording.requests).toHaveLength(1);
+  });
+});

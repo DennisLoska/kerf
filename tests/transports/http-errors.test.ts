@@ -1,0 +1,102 @@
+import { describe, expect, it } from "vitest";
+
+import { KerfError } from "../../src/errors.js";
+import { classifyHttpFailure } from "../../src/transports/http-errors.js";
+import type { Route } from "../../src/types.js";
+
+const route: Route = { provider: "openai", model: "gpt-4.1" };
+
+describe("classifyHttpFailure", () => {
+  it("classifies HTTP 429 as rate_limited and preserves retryAfterMs", () => {
+    const error = classifyHttpFailure({ route, status: 429, retryAfter: "3" });
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect(error.code).toBe("rate_limited");
+    expect(error.status).toBe(429);
+    expect(error.retryAfterMs).toBe(3_000);
+  });
+
+  it("keeps 429 rate_limited when the provider code is unknown", () => {
+    expect(
+      classifyHttpFailure({ route, status: 429, providerCode: "totally_unknown_code" }).code,
+    ).toBe("rate_limited");
+  });
+
+  it.each([500, 502, 503, 504])("classifies HTTP %i as provider_unavailable", (status) => {
+    expect(classifyHttpFailure({ route, status }).code).toBe("provider_unavailable");
+  });
+
+  it("classifies a network failure as provider_unavailable", () => {
+    expect(classifyHttpFailure({ route, networkFailure: true }).code).toBe(
+      "provider_unavailable",
+    );
+  });
+
+  it.each([401, 403])("classifies HTTP %i as auth by default", (status) => {
+    expect(classifyHttpFailure({ route, status }).code).toBe("auth");
+  });
+
+  it.each(["content_policy_violation", "policy_violation"])(
+    "classifies an explicit policy denial code %s as policy",
+    (providerCode) => {
+      expect(classifyHttpFailure({ route, status: 403, providerCode }).code).toBe("policy");
+    },
+  );
+
+  it("classifies HTTP 408 as timeout", () => {
+    expect(classifyHttpFailure({ route, status: 408 }).code).toBe("timeout");
+  });
+
+  it.each([400, 404, 422])("classifies arbitrary HTTP %i as invalid_request", (status) => {
+    expect(classifyHttpFailure({ route, status }).code).toBe("invalid_request");
+  });
+
+  const unsupportedCases: readonly {
+    status: number;
+    parameter?: string;
+    providerCode?: string;
+  }[] = [
+    { status: 400, parameter: "response_format" },
+    { status: 400, parameter: "prompt_cache_key" },
+    { status: 422, parameter: "response_format" },
+    { status: 422, parameter: "prompt_cache_key" },
+    { status: 400, providerCode: "unsupported_parameter" },
+    { status: 400, providerCode: "unsupported_value" },
+    { status: 422, providerCode: "unsupported_parameter" },
+  ];
+
+  it.each(unsupportedCases)(
+    "classifies structured unsupported capability evidence %j",
+    (input) => {
+      expect(classifyHttpFailure({ route, ...input }).code).toBe("unsupported_capability");
+    },
+  );
+
+  it("classifies an aborted caller signal as aborted", () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    expect(classifyHttpFailure({ route, signal: controller.signal }).code).toBe("aborted");
+  });
+
+  const ambiguousCases: readonly {
+    status: number;
+    parameter?: string;
+    providerCode?: string;
+  }[] = [
+    { status: 400, providerCode: "rate_limit_exceeded" },
+    { status: 400, providerCode: "something_unsupported" },
+    { status: 400, parameter: "messages" },
+  ];
+
+  it.each(ambiguousCases)(
+    "does not infer capability or rate-limit codes from ambiguous evidence %j",
+    (input) => {
+      const error = classifyHttpFailure({ route, ...input });
+
+      expect(error.code).toBe("invalid_request");
+      expect(error.code).not.toBe("rate_limited");
+      expect(error.code).not.toBe("unsupported_capability");
+    },
+  );
+});
