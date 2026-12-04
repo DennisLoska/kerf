@@ -238,7 +238,7 @@ Audit of every registered Provider kind, Protocol, and request path (`complete`,
 
 Limits common to all kinds: `listModels()` and `status()` without `refresh`/`probe` make no requests; a refresh failure (including auth, quota, or Go `MissingSessionID`) leaves that provider's catalog at its declared models and never throws per provider; a probe failure reports `unreachable`; both respect `timeoutMs`/`signal`. Discovery and probes never consume Retry, Fallback, or Cooldown. `completeObject` validation failures map to `invalid_output`; mode-skip memoization is per `(provider, model)` and per Router.
 
-**OpenCode Go envelope detection on Chat:** the OpenAI SDK keeps only `body.error` when an error body has one, discarding outer fields. For the actual `opencode-go` kind only, Kerf inspects HTTP `400` bodies (via a clone) and event-stream bytes (pass-through, unmodified) at its own `fetch` boundary for the exact identifier and marks that response; nothing is logged, stored, or rewritten. Messages parses error bodies itself and needs no boundary inspection.
+**OpenCode Go envelope detection on Chat:** the OpenAI SDK keeps only `body.error` when an error body has one, discarding outer fields. For the actual `opencode-go` kind only, Kerf inspects HTTP `400` bodies and event-stream bytes through a cancellation-aware pass-through at its own `fetch` boundary as the SDK consumes them, marking only responses with the exact identifier; no response bytes are rewritten or logged, and raw bodies are not retained. Messages parses error bodies itself and needs no boundary inspection.
 
 **Session lifetime & overrides:** only OpenCode Go uses sessions; see [Sessions & Client Identification](#sessions--client-identification).
 
