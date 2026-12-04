@@ -90,7 +90,7 @@ interface Attempt {
 }
 
 class RequestRun {
-  private readonly deadline: Deadline;
+  readonly deadline: Deadline;
   private readonly selection: ReturnType<typeof selectRoutes>;
   private readonly attempts: AttemptFailure[] = [];
   private count = 0;
@@ -107,8 +107,6 @@ class RequestRun {
     this.selection = selectRoutes(config, options);
     this.deadline = requestDeadline(options.timeoutMs ?? config.timeoutMs, options.signal);
   }
-
-  get signal(): AbortSignal { return this.deadline.signal; }
 
   dispose(): void { this.deadline.dispose(); }
 
@@ -351,7 +349,7 @@ export function createRouter(input: RouterConfig): Router {
           if (attempted) await run.recheckCooldown(candidate);
           attempted = true;
           return run.complete(candidate, prepared);
-        }, run.signal);
+        }, run.deadline);
       }, true), memo);
     },
     listModels(options) { return buildCatalog(providers, { timeoutMs: config.timeoutMs, ...options }); },

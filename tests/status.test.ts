@@ -36,8 +36,17 @@ afterEach(() => {
   }
 });
 
-function providerFor(id: string, transport: Transport): ReturnType<typeof custom> {
-  return custom({ id, defaultModel: `${id}-default`, transport });
+function providerFor(
+  id: string,
+  transport: Transport,
+  options: { timeoutMs?: number } = {},
+): ReturnType<typeof custom> {
+  return custom({
+    id,
+    defaultModel: `${id}-default`,
+    transport,
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+  });
 }
 
 async function capture(promise: Promise<unknown>): Promise<unknown> {
@@ -219,5 +228,54 @@ describe("router.status", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("reports unreachable when probe spins past the provider deadline before returning ready", async () => {
+    const alpha: Transport = {
+      async complete() {
+        throw new Error("unexpected complete");
+      },
+      stream() {
+        throw new Error("unexpected stream");
+      },
+      async probe() {
+        const end = performance.now() + 30;
+        while (performance.now() < end) {
+          // Spin synchronously past the provider timeout without yielding to timers.
+        }
+        return "ready";
+      },
+    };
+    const router = createRouter({
+      providers: [providerFor("alpha", alpha, { timeoutMs: 15 })],
+    });
+
+    const status = await router.status({ probe: true, timeoutMs: 5_000 });
+
+    expect(status.providers[0]?.health).toBe("unreachable");
+  });
+
+  it("throws aborted if caller signal aborts synchronously during probe before it resolves", async () => {
+    const caller = new AbortController();
+    const alpha: Transport = {
+      async complete() {
+        throw new Error("unexpected complete");
+      },
+      stream() {
+        throw new Error("unexpected stream");
+      },
+      async probe() {
+        caller.abort();
+        return "ready";
+      },
+    };
+    const router = createRouter({ providers: [providerFor("alpha", alpha)] });
+
+    const error = await capture(
+      router.status({ probe: true, signal: caller.signal, timeoutMs: 5_000 }),
+    );
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("aborted");
   });
 });

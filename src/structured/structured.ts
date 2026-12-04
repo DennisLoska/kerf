@@ -1,4 +1,6 @@
 import { KerfError } from "../errors.js";
+import { cancellable, checkDeadline } from "../router/deadline.js";
+import type { Deadline } from "../router/deadline.js";
 import { extractJson } from "./json.js";
 import type {
   Completion,
@@ -16,62 +18,35 @@ export type StructuredRouteExecutor<T> = (
   execute: (
     route: Route,
     attempt: (request: CompletionRequest) => Promise<Completion>,
-    deadlineSignal: AbortSignal,
+    deadline: Deadline,
   ) => Promise<StructuredCompletion<T>>,
 ) => Promise<StructuredCompletion<T>>;
-
-function throwIfCancelled(route: Route, deadlineSignal: AbortSignal, callerSignal?: AbortSignal): void {
-  if (callerSignal?.aborted) throw new KerfError("aborted", { route });
-  if (deadlineSignal.aborted) throw new KerfError("timeout", { route });
-}
 
 async function validateOutput<T>(
   schema: StructuredSchema<T>,
   text: string,
   route: Route,
-  deadlineSignal: AbortSignal,
+  deadline: Deadline,
   callerSignal?: AbortSignal,
 ): Promise<T> {
-  throwIfCancelled(route, deadlineSignal, callerSignal);
+  checkDeadline(deadline, callerSignal, route);
   let parsed: unknown;
   try {
     parsed = extractJson(text);
   } catch {
+    checkDeadline(deadline, callerSignal, route);
     throw new KerfError("invalid_output", { route });
   }
-  throwIfCancelled(route, deadlineSignal, callerSignal);
+  checkDeadline(deadline, callerSignal, route);
   try {
-    const value = await new Promise<T>((resolve, reject) => {
-      if (deadlineSignal.aborted) {
-        reject(deadlineSignal.reason);
-        return;
-      }
-      const cleanup = (): void => deadlineSignal.removeEventListener("abort", onAbort);
-      const onAbort = (): void => {
-        cleanup();
-        reject(deadlineSignal.reason);
-      };
-      deadlineSignal.addEventListener("abort", onAbort, { once: true });
-      Promise.resolve()
-        .then(() => {
-          if (deadlineSignal.aborted) throw deadlineSignal.reason;
-          return schema.validate(parsed);
-        })
-        .then(
-          result => {
-            cleanup();
-            resolve(result);
-          },
-          error => {
-            cleanup();
-            reject(error);
-          },
-        );
-    });
-    throwIfCancelled(route, deadlineSignal, callerSignal);
+    const value = await cancellable(async () => {
+      checkDeadline(deadline, callerSignal, route);
+      return await schema.validate(parsed);
+    }, deadline.signal);
+    checkDeadline(deadline, callerSignal, route);
     return value;
   } catch {
-    throwIfCancelled(route, deadlineSignal, callerSignal);
+    checkDeadline(deadline, callerSignal, route);
     throw new KerfError("invalid_output", { route });
   }
 }
@@ -83,15 +58,10 @@ export async function completeStructured<T>(
 ): Promise<StructuredCompletion<T>> {
   const { schema, modes = MODES, ...base } = request;
   if (!modes.length || modes.some(mode => !MODES.includes(mode))) throw new KerfError("invalid_request");
-  return execute(async (route, attempt, deadlineSignal) => {
+  return execute(async (route, attempt, deadline) => {
     const key = JSON.stringify([route.provider, route.model]);
-    let unsupported = memo.get(key);
-    if (!unsupported) {
-      unsupported = new Set();
-      memo.set(key, unsupported);
-    }
     for (const mode of modes) {
-      if (unsupported.has(mode)) continue;
+      if (memo.get(key)?.has(mode) ?? false) continue;
       const prepared: CompletionRequest = mode === "json_schema"
         ? { ...base, responseFormat: { type: "json_schema", name: schema.name, schema: schema.jsonSchema } }
         : {
@@ -104,10 +74,15 @@ export async function completeStructured<T>(
         completion = await attempt(prepared);
       } catch (error) {
         if (!(error instanceof KerfError) || error.code !== "unsupported_capability") throw error;
+        let unsupported = memo.get(key);
+        if (!unsupported) {
+          unsupported = new Set();
+          memo.set(key, unsupported);
+        }
         unsupported.add(mode);
         continue;
       }
-      const value = await validateOutput(schema, completion.text, completion.route, deadlineSignal, request.signal);
+      const value = await validateOutput(schema, completion.text, completion.route, deadline, request.signal);
       return { completion, mode, value };
     }
     throw new KerfError("unsupported_capability", { route });

@@ -204,10 +204,11 @@ describe("router.complete", () => {
 
     const before = Date.now();
     await router.complete(REQUEST);
+    const after = Date.now();
 
     const entries = await cooldowns.list();
-    expect(entries[0]!.until - before).toBeLessThanOrEqual(1_000);
-    expect(entries[0]!.until - before).toBeGreaterThan(0);
+    expect(entries[0]!.until).toBeGreaterThanOrEqual(before + 1_000);
+    expect(entries[0]!.until).toBeLessThanOrEqual(after + 1_000);
   });
 
   it("uses the default cooldown for provider_unavailable and falls back", async () => {

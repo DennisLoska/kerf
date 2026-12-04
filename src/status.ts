@@ -13,11 +13,14 @@ export async function buildStatus(providers: readonly RuntimeProvider[], cooldow
       if (configured && options.probe) {
         const attempt = createAttemptDeadline(deadline, provider.config.timeoutMs);
         try {
-          health = await cancellable(async () => {
+          const probed = await cancellable(async () => {
             const transport = await provider.transportFor({ provider: provider.id, model: provider.config.defaultModel });
             attempt.signal.throwIfAborted();
+            if (attempt.remainingMs() <= 0) return "unreachable";
             return await transport.probe?.({ signal: attempt.signal }) ?? "unknown";
           }, attempt.signal);
+          checkDeadline(deadline, options.signal);
+          health = attempt.signal.aborted || attempt.remainingMs() <= 0 ? "unreachable" : probed;
         } catch {
           checkDeadline(deadline, options.signal);
           health = "unreachable";

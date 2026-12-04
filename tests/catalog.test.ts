@@ -11,6 +11,7 @@ function providerFor(
     defaultModel?: string;
     allow?: readonly string[];
     models?: readonly ModelDefinition[];
+    timeoutMs?: number;
   } = {},
 ): ReturnType<typeof custom> {
   return custom({
@@ -19,6 +20,7 @@ function providerFor(
     transport,
     ...(options.allow !== undefined ? { allow: options.allow } : {}),
     ...(options.models !== undefined ? { models: options.models } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   });
 }
 
@@ -249,5 +251,61 @@ describe("router.listModels", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("discards stale discovered models when listModels spins past the provider deadline", async () => {
+    const alpha: Transport = {
+      async complete() {
+        throw new Error("unexpected complete");
+      },
+      stream() {
+        throw new Error("unexpected stream");
+      },
+      async listModels() {
+        const end = performance.now() + 30;
+        while (performance.now() < end) {
+          // Spin synchronously past the provider timeout without yielding to timers.
+        }
+        return [{ id: "alpha-stale" }];
+      },
+    };
+    const router = createRouter({
+      providers: [
+        providerFor("alpha", alpha, {
+          timeoutMs: 15,
+          models: [{ id: "alpha-configured" }],
+        }),
+      ],
+    });
+
+    const catalog = await router.listModels({ refresh: true, timeoutMs: 5_000 });
+
+    expect(catalog.models.some((model) => model.id === "alpha-stale")).toBe(false);
+    expect(catalog.models.some((model) => model.id === "alpha-configured")).toBe(true);
+    expect(catalog.models.some((model) => model.id === "alpha-default")).toBe(true);
+  });
+
+  it("throws aborted if caller signal aborts synchronously during listModels before it resolves", async () => {
+    const caller = new AbortController();
+    const alpha: Transport = {
+      async complete() {
+        throw new Error("unexpected complete");
+      },
+      stream() {
+        throw new Error("unexpected stream");
+      },
+      async listModels() {
+        caller.abort();
+        return [{ id: "alpha-stale" }];
+      },
+    };
+    const router = createRouter({ providers: [providerFor("alpha", alpha)] });
+
+    const error = await capture(
+      router.listModels({ refresh: true, signal: caller.signal, timeoutMs: 5_000 }),
+    );
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("aborted");
   });
 });

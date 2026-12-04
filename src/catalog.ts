@@ -15,10 +15,13 @@ export async function buildCatalog(providers: readonly RuntimeProvider[], option
           const discovered = await cancellable(async () => {
             if (!await provider.isConfigured()) return [];
             const transport = await provider.transportFor({ provider: provider.id, model: provider.config.defaultModel });
-            if (attempt.signal.aborted) return [];
+            if (attempt.signal.aborted || attempt.remainingMs() <= 0) return [];
             return await transport.listModels?.({ signal: attempt.signal }) ?? [];
           }, attempt.signal);
-          for (const model of discovered) entries.set(model.id, model);
+          checkDeadline(deadline, options.signal);
+          if (!attempt.signal.aborted && attempt.remainingMs() > 0) {
+            for (const model of discovered) entries.set(model.id, model);
+          }
         } catch {
           checkDeadline(deadline, options.signal);
         } finally {

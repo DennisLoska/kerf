@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { createRouter, custom, KerfError, memoryCooldownStore } from "../../src/index.js";
+import { createDeadline } from "../../src/router/deadline.js";
+import { completeStructured } from "../../src/structured/structured.js";
+import type { StructuredCapabilityMemo } from "../../src/structured/structured.js";
 import type { CooldownStore, RouterEvent, StructuredSchema, Transport } from "../../src/types.js";
 import { fakeTransport } from "../helpers/fake-transport.js";
 
@@ -473,5 +476,98 @@ describe("router.completeObject", () => {
     expect(structuredResult.completion.route.provider).toBe("secondary");
     expect(primaryCallCount).toBe(2);
     expect(secondary.completionRequests).toHaveLength(2);
+  });
+
+  it("times out when a synchronous validator spins past timeoutMs before returning", async () => {
+    const primary = fakeTransport({ completions: [{ text: '{"answer":42}' }] });
+    const secondary = fakeTransport({ completions: [{ text: '{"answer":99}' }] });
+    const router = createRouter({
+      providers: [providerFor("primary", primary), providerFor("secondary", secondary)],
+      timeoutMs: 15,
+    });
+    const schema = answerSchema((value) => {
+      const end = performance.now() + 30;
+      while (performance.now() < end) {
+        // Spin synchronously to block the event loop past timeoutMs.
+      }
+      return value as Answer;
+    });
+
+    const error = await capture(router.completeObject({ ...REQUEST, schema }));
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect(error).toMatchObject({
+      code: "timeout",
+      route: { provider: "primary", model: "primary-default" },
+    });
+    expect(primary.completionRequests).toHaveLength(1);
+    expect(secondary.completionRequests).toHaveLength(0);
+  });
+
+  it("aborts when the caller signal is aborted during synchronous validation", async () => {
+    const caller = new AbortController();
+    const primary = fakeTransport({ completions: [{ text: '{"answer":42}' }] });
+    const secondary = fakeTransport({ completions: [{ text: '{"answer":99}' }] });
+    const router = createRouter({
+      providers: [providerFor("primary", primary), providerFor("secondary", secondary)],
+      timeoutMs: 5_000,
+    });
+    const schema = answerSchema((value) => {
+      caller.abort();
+      return value as Answer;
+    });
+
+    const error = await capture(router.completeObject({ ...REQUEST, schema, signal: caller.signal }));
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect(error).toMatchObject({
+      code: "aborted",
+      route: { provider: "primary", model: "primary-default" },
+    });
+    expect(primary.completionRequests).toHaveLength(1);
+    expect(secondary.completionRequests).toHaveLength(0);
+  });
+
+  it("allocates a capability memo entry only when unsupported_capability is recorded", async () => {
+    const memo: StructuredCapabilityMemo = new Map();
+    const route = { provider: "primary", model: "primary-default" };
+    const deadline = createDeadline(5_000);
+    try {
+      const ok = await completeStructured(
+        { ...REQUEST, schema: answerSchema() },
+        (operation) =>
+          operation(
+            route,
+            async () => ({ route, text: '{"answer":1}', toolCalls: [], finishReason: "stop" }),
+            deadline,
+          ),
+        memo,
+      );
+
+      expect(ok.mode).toBe("json_schema");
+      expect(memo.size).toBe(0);
+
+      let calls = 0;
+      const downgraded = await completeStructured(
+        { ...REQUEST, schema: answerSchema() },
+        (operation) =>
+          operation(
+            route,
+            async () => {
+              calls += 1;
+              if (calls === 1) throw new KerfError("unsupported_capability");
+              return { route, text: '{"answer":2}', toolCalls: [], finishReason: "stop" };
+            },
+            deadline,
+          ),
+        memo,
+      );
+
+      expect(downgraded.mode).toBe("json_object");
+      expect(memo.size).toBe(1);
+      expect(memo.get(JSON.stringify([route.provider, route.model]))?.has("json_schema")).toBe(true);
+    } finally {
+      deadline.dispose();
+    }
   });
 });

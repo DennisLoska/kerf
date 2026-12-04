@@ -49,7 +49,7 @@ export function createAttemptDeadline(deadline: Deadline, providerTimeoutMs?: nu
 
 export function checkDeadline(deadline: Deadline, callerSignal?: AbortSignal, route?: Route): void {
   if (callerSignal?.aborted) throw new KerfError("aborted", { route });
-  if (deadline.remainingMs() <= 0) throw new KerfError("timeout", { route });
+  if (deadline.signal.aborted || deadline.remainingMs() <= 0) throw new KerfError("timeout", { route });
 }
 
 // Race even non-cooperative custom transports against cancellation.
