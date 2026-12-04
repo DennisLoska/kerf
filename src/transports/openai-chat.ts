@@ -50,6 +50,7 @@ import type {
 } from "../types.js";
 import { chatCapabilities } from "./capabilities.js";
 import { classifyHttpFailure } from "./http-errors.js";
+import type { TransportProviderKind } from "./http-errors.js";
 
 export interface OpenAIChatTransportOptions {
   apiKey: string;
@@ -57,6 +58,8 @@ export interface OpenAIChatTransportOptions {
   fetch?: typeof globalThis.fetch;
   headers?: HeadersInit;
   models?: readonly ModelDefinition[];
+  /** Actual provider kind, enabling exact provider-specific error codes. */
+  providerKind?: TransportProviderKind;
 }
 
 const TRANSPORT_BLOCKED_HEADERS = new Set(["authorization", "x-api-key", "api-key", "__proto__"]);
@@ -482,6 +485,7 @@ function mapTransportError(
   error: unknown,
   route: Route | undefined,
   signal: AbortSignal,
+  providerKind?: TransportProviderKind,
 ): KerfError {
   if (error instanceof KerfError) {
     if (error.route !== undefined || route === undefined) {
@@ -527,6 +531,11 @@ function mapTransportError(
       parameter,
       retryAfter,
       signal,
+      ...(providerKind !== undefined ? { providerKind } : {}),
+      // The SDK stores the structured error object (or the whole body when it
+      // has no `error` field); status is absent only for in-stream error events.
+      errorPayload: error.error,
+      streamEvent: status === undefined,
     });
   }
 
@@ -591,8 +600,10 @@ function createIsolatedOpenAIClient(options: ClientOptions, apiKey: string): Ope
 export class OpenAIChatTransport implements Transport {
   private readonly client: OpenAI;
   private readonly modelsById: ReadonlyMap<string, ModelDefinition>;
+  private readonly providerKind: TransportProviderKind | undefined;
 
   constructor(options: OpenAIChatTransportOptions) {
+    this.providerKind = options.providerKind;
     const defaultHeaders = sanitizeHeaders(options.headers, TRANSPORT_BLOCKED_HEADERS);
     this.modelsById = new Map(
       (options.models ?? []).map((model) => [model.id, snapshotModel(model)]),
@@ -763,11 +774,11 @@ export class OpenAIChatTransport implements Transport {
           const retryResponse = await this.client.chat.completions.create(retryParams, options);
           return this.normalizeCompletion(retryResponse, route, request.reasoning ?? "preserve");
         } catch (retryError) {
-          throw mapTransportError(retryError, route, signal);
+          throw mapTransportError(retryError, route, signal, this.providerKind);
         }
       }
 
-      throw mapTransportError(error, route, signal);
+      throw mapTransportError(error, route, signal, this.providerKind);
     }
   }
 
@@ -799,10 +810,10 @@ export class OpenAIChatTransport implements Transport {
         try {
           sdkStream = await this.client.chat.completions.create(retryParams, options);
         } catch (retryError) {
-          throw mapTransportError(retryError, route, signal);
+          throw mapTransportError(retryError, route, signal, this.providerKind);
         }
       } else {
-        throw mapTransportError(error, route, signal);
+        throw mapTransportError(error, route, signal, this.providerKind);
       }
     }
 
@@ -906,7 +917,7 @@ export class OpenAIChatTransport implements Transport {
         ...(usage !== undefined ? { usage } : {}),
       };
     } catch (error) {
-      throw mapTransportError(error, routeCopy, signal);
+      throw mapTransportError(error, routeCopy, signal, this.providerKind);
     } finally {
       if (!completed && !sdkStream.controller.signal.aborted) {
         sdkStream.controller.abort();
@@ -939,7 +950,7 @@ export class OpenAIChatTransport implements Transport {
       }
       return models;
     } catch (error) {
-      throw mapTransportError(error, undefined, options.signal);
+      throw mapTransportError(error, undefined, options.signal, this.providerKind);
     }
   }
 

@@ -1,6 +1,38 @@
 import { KerfError, markNonResponseFormatCapabilityError, parseRetryAfter } from "../errors.js";
 import type { KerfErrorOptions } from "../errors.js";
-import type { Route } from "../types.js";
+import type { ProviderConfig, Route } from "../types.js";
+
+/** Actual configured provider kind; never derived from a provider id, URL or message. */
+export type TransportProviderKind = ProviderConfig["kind"];
+
+/**
+ * OpenCode Go rejects requests without a session with this exact structured error
+ * identifier. It is a route-local integration problem, not a caller request error.
+ */
+const OPENCODE_GO_MISSING_SESSION = "MissingSessionID";
+
+function hasExactIdentifier(value: unknown, identifier: string): boolean {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  return record.type === identifier || record.code === identifier;
+}
+
+/**
+ * True only when a parsed error payload carries the exact OpenCode Go
+ * MissingSessionID identifier as `type` or `code`, either at the top level or in
+ * the nested `error` object. Message text is never inspected.
+ */
+export function isOpenCodeGoMissingSession(payload: unknown): boolean {
+  if (hasExactIdentifier(payload, OPENCODE_GO_MISSING_SESSION)) {
+    return true;
+  }
+  if (typeof payload !== "object" || payload === null) {
+    return false;
+  }
+  return hasExactIdentifier((payload as { error?: unknown }).error, OPENCODE_GO_MISSING_SESSION);
+}
 
 export interface ClassifyHttpFailureInput {
   route?: Route;
@@ -10,6 +42,12 @@ export interface ClassifyHttpFailureInput {
   retryAfter?: string | null;
   signal?: AbortSignal;
   networkFailure?: boolean;
+  /** Actual provider kind of the Route; enables exact provider-specific codes only. */
+  providerKind?: TransportProviderKind;
+  /** Parsed structured error payload; inspected only for exact provider-specific identifiers. */
+  errorPayload?: unknown;
+  /** True for structured error events inside an established stream (no HTTP status). */
+  streamEvent?: boolean;
 }
 
 const POLICY_CODES = new Set([
@@ -61,6 +99,14 @@ export function classifyHttpFailure(input: ClassifyHttpFailureInput): KerfError 
 
   if (networkFailure === true) {
     return new KerfError("provider_unavailable", errorOptions(route));
+  }
+
+  if (
+    input.providerKind === "opencode-go" &&
+    (status === 400 || (status === undefined && input.streamEvent === true)) &&
+    isOpenCodeGoMissingSession(input.errorPayload)
+  ) {
+    return new KerfError("configuration", errorOptions(route, status));
   }
 
   const retryAfterMs = parseRetryAfter(input.retryAfter);

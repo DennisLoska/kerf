@@ -6,6 +6,11 @@ export const DEFAULT_OPENCODE_GO_OPENAI_BASE_URL = "https://opencode.ai/inferenc
 export const DEFAULT_OPENCODE_GO_ANTHROPIC_BASE_URL =
   "https://opencode.ai/inference/go/anthropic/v1";
 
+/** Kerf release identified to OpenCode Go; keep in sync with package.json. */
+export const KERF_VERSION = "0.1.0";
+/** Default client identification sent to OpenCode Go unless the caller sets user-agent. */
+export const KERF_USER_AGENT = `Kerf/${KERF_VERSION}`;
+
 function stripProviderPrefix(model: string, id: string): string {
   const idPrefix = `${id}/`;
   if (model.startsWith(idPrefix)) {

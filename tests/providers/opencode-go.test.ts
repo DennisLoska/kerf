@@ -283,7 +283,7 @@ describe("opencode go runtime transport", () => {
     );
   });
 
-  it("does not send a session header when none is configured", async () => {
+  it("does not invent a session outside a Router lifetime", async () => {
     const { runtime, recording } = openCodeHarness({ defaultModel: "deepseek-v4.1-flash" }, [
       chatCompletionResponse(),
     ]);

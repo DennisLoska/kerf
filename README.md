@@ -186,10 +186,50 @@ Protocol resolution order for a model:
 2. Matching entry's `protocol` in `models`
 3. Built-in heuristic (`claude-*` → `"anthropic-messages"`, otherwise `"openai-chat"`), unless `strictProtocols: true` is set, which throws `KerfError("configuration")` for unmapped models.
 
-Pass `session` on `opencodeGo({ session })` or per request to attach `x-opencode-session`.
+### Sessions & Client Identification
+
+OpenCode Go [requires a stable session ID](https://opencode.ai/docs/console/harnesses/) in `x-opencode-session` and asks clients to [identify themselves with their own user agent](https://opencode.ai/docs/console/go/). Kerf sends both on every OpenCode Go request (both Protocols, `complete` and `stream`):
+
+- **Session precedence:** a nonempty per-request `session` → a nonempty `opencodeGo({ session })` → a Router default. Blank or whitespace-only values are ignored.
+- **Router default:** each `Router` instance generates **one** opaque random ID (never derived from credentials) and shares it across every OpenCode Go registration in that Router. It is never regenerated per call, Attempt, Retry, Fallback, Cooldown, quota failure, `complete`/`stream`, or concurrent request, and is never written back into your provider config or surfaced in errors or hooks. Separate `Router` instances get separate defaults.
+- Callers with independent conversations should pass their own `session` per request (or use separate `Router` instances); the default identifies the Router lifetime, not a conversation, and is not a quota reset mechanism.
+- **User agent:** `Kerf/<version>` unless a `user-agent` header is configured on the provider or Router; explicit values always win.
+- Go metadata is attached only to providers whose actual kind is `opencode-go` — never to `openai`, `anthropic`, `openai-compatible`, `lmstudio`, or `custom` providers, whatever their `id` or `baseURL`. Per-request `headers` cannot override `x-opencode-session` or credentials.
+
+### OpenCode Go Error Diagnostics
+
+| Go response | `KerfError.code` | Default policy effect |
+| --- | --- | --- |
+| HTTP `400` with exact structured `MissingSessionID` as `type` or `code` (top-level, or nested in the documented `{ "type": "error", "error": { ... } }` envelope) | `configuration` (route-local, `status: 400`) | Terminal; falls back only if you opt in with `fallbackOn: [..., "configuration"]` |
+| The same exact identifier in a pre-output stream error event | `configuration` | As above; never replays a stream after caller-visible output |
+| HTTP `429` (e.g. `GoUsageLimitError`) | `rate_limited` with bounded `Retry-After` | Fallback + Cooldown (unchanged) |
+| Any other 4xx/5xx, near-miss identifiers (case or whitespace variants, `name`, message text) | Generic HTTP mapping (see audit below) | Unchanged |
+
+Matching is exact and structured; message text is never inspected, the raw response body is never exposed on errors or hooks, and the rule applies only to providers whose actual kind is `opencode-go`. With the Router default session above, `MissingSessionID` indicates an integration problem (e.g. a proxy stripping the header), not a caller request error.
 
 > [!WARNING]
 > **Extra Usage caveat:** Kerf cannot inspect or enforce account-level billing settings. If **Extra Usage** is enabled in the OpenCode Console, OpenCode bills your prepaid balance instead of returning HTTP `429`, so Kerf will not detect quota exhaustion or fall back to OpenAI/Anthropic. Disable Extra Usage (and manage provider-side spending caps independently) if you want quota exhaustion to trigger Kerf fallback. Kerf does not guarantee prevention of provider-side charges.
+
+---
+
+## Provider Contract Audit
+
+Audit of every registered Provider kind, Protocol, and request path (`complete`, `stream`, `completeObject`, `listModels`, `status`). No live traffic or credentials are used by the test suite; behavior is pinned with recorded `fetch` fixtures.
+
+| Provider | Protocol / endpoint | Auth & defaults | Kerf-added metadata | Official docs |
+| --- | --- | --- | --- | --- |
+| `openai` | OpenAI Chat, `https://api.openai.com/v1/chat/completions` | `Authorization: Bearer` from `apiKey` → `OPENAI_API_KEY`; SDK retries disabled (`maxRetries: 0`); ambient `OPENAI_CUSTOM_HEADERS` ignored | none | [Chat Completions](https://platform.openai.com/docs/api-reference/chat), [error codes](https://platform.openai.com/docs/guides/error-codes) |
+| `anthropic` | Anthropic Messages, `https://api.anthropic.com/v1/messages` | `x-api-key` from `apiKey` → `ANTHROPIC_API_KEY`; `anthropic-version: 2023-06-01` unless `anthropicVersion` set | none | [Messages](https://docs.anthropic.com/en/api/messages), [errors](https://docs.anthropic.com/en/api/errors), [versioning](https://docs.anthropic.com/en/api/versioning) |
+| `openaiCompatible` | OpenAI Chat, `config.baseURL` (required; missing or blank rejected with `configuration` when the Router is created) | `Bearer` from `apiKey`, else `"local"`; always considered configured | none | [OpenAI Chat Completions](https://platform.openai.com/docs/api-reference/chat) |
+| `lmstudio` | OpenAI Chat, `http://127.0.0.1:1234/v1` | `Bearer` from `apiKey`, else `"local"` | none | [LM Studio OpenAI compatibility](https://lmstudio.ai/docs/app/api/endpoints/openai) |
+| `opencodeGo` | OpenAI Chat `…/inference/go/openai/v1` or Anthropic Messages `…/inference/go/anthropic/v1`, chosen per model (see Protocol Routing) | `apiKey` → `OPENCODE_API_KEY` → auth file; Chat uses `Bearer`, Messages uses `x-api-key` | `x-opencode-session`, `user-agent: Kerf/<version>` (see Sessions) | [Go](https://opencode.ai/docs/console/go/), [Harnesses & sessions](https://opencode.ai/docs/console/harnesses/) |
+| `custom` | Caller `Transport` (interface unchanged) | Owned by the transport; always considered configured | none — Kerf never adds headers or sessions | — |
+
+**Generic error normalization** (both Protocols, all kinds, unchanged by this audit): abort → `aborted`; network failure → `provider_unavailable`; `408` → `timeout`; `429` → `rate_limited` (+ bounded `Retry-After`); `5xx` including `529` → `provider_unavailable`; `401`/`403` → `auth` (documented policy codes → `policy`); `400`/`422` → `invalid_request`, except documented policy codes → `policy` and unsupported-parameter codes → `unsupported_capability`; other `4xx` → `invalid_request`. Anthropic-format stream `error` events map `rate_limit_error` → `rate_limited`, `overloaded_error`/`api_error` → `provider_unavailable`, `timeout_error` → `timeout`, `authentication_error`/`permission_error` → `auth`, `invalid_request_error`/`not_found_error`/`request_too_large` → `invalid_request`, documented policy types → `policy`; unknown → `internal`. A `custom` transport's thrown `KerfError` keeps its code; any other thrown value becomes `internal`. Errors carry only `code`, `route`, `status`, and `retryAfterMs` — never raw provider bodies or credentials.
+
+**Session lifetime & overrides:** only OpenCode Go uses sessions; see [Sessions & Client Identification](#sessions--client-identification).
+
+**Explicitly unchanged:** Route selection, Pinned Routes, Retry, Fallback eligibility (`fallbackOn`), Cooldown (`cooldownOn`, `defaultCooldownMs`, `maxCooldownMs`), `maxAttempts`, quota scopes, and Deadline handling are untouched by provider diagnostics. The only effect of the OpenCode Go diagnostic is that a `MissingSessionID` failure reports `configuration` instead of `invalid_request`; whether that falls back remains your `fallbackOn` choice, and it never triggers Cooldown under the default policy.
 
 ---
 

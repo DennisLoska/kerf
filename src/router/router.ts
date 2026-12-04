@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { matchesModel, mergeHeaders, normalizeConfig } from "../config.js";
 import type { NormalizedRouterConfig, NormalizedProviderConfig } from "../config.js";
 import { memoryCooldownStore } from "../cooldowns/memory.js";
@@ -316,10 +318,15 @@ class RequestRun {
 
 export function createRouter(input: RouterConfig): Router {
   const config = normalizeConfig(input);
+  // One opaque OpenCode Go default session for this Router's lifetime, shared by
+  // every Go registration; never regenerated on retry, fallback, error or call.
+  const goDefaults = config.providers.some(provider => provider.kind === "opencode-go")
+    ? { defaultSession: randomUUID() }
+    : undefined;
   const providers = config.providers.map(provider => createRuntimeProvider({
     ...provider,
     headers: mergeHeaders(config.headers, provider.headers),
-  }));
+  }, provider.kind === "opencode-go" ? goDefaults : undefined));
   const runtimes = new Map(providers.map(provider => [provider.id, provider]));
   const hooks = config.hooks;
   const emit = (event: RouterEvent): void => notify(hooks, (target, payload) => target.onEvent?.(payload), event);
