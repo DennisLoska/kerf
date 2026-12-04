@@ -215,7 +215,7 @@ describe("RoutesExhaustedError", () => {
     expect(error).toBeInstanceOf(KerfError);
     expect(error.code).toBe("routes_exhausted");
     expect(error.attempts).toEqual(attempts);
-    expect(error.message.length).toBeGreaterThan(0);
+    expect(error.message).toBe("All routes were exhausted");
   });
 
   it("keeps attempts out of the allowlisted serialized form", () => {

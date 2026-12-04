@@ -14,7 +14,7 @@ const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   model_not_allowed: "Model is not permitted by the provider allowlist",
   route_unresolved: "Could not resolve a unique route for the request",
   invalid_output: "Model output failed structured validation",
-  routes_exhausted: "All candidate routes were exhausted",
+  routes_exhausted: "All routes were exhausted",
   configuration: "Invalid router configuration",
   internal: "Internal router error",
 };

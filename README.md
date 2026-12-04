@@ -11,7 +11,7 @@
 ## Why Kerf
 
 - **One normalized surface** — talk to OpenAI, Anthropic, OpenCode Go, LM Studio, OpenAI-compatible servers, and custom transports through a single `Router` contract (`complete`, `stream`, `completeObject`, `listModels`, `status`).
-- **Deliberate, quota-aware fallback** — routes follow an explicit ladder, fail over only on eligible error codes, and respect per-route or per-quota cooldowns instead of hammering rate-limited upstreams.
+- **Deliberate, quota-aware fallback** — routes follow an explicit ladder, fall back only on eligible error codes, and respect per-route or per-quota cooldowns instead of hammering rate-limited upstreams.
 - **No daemon required** — share cooldown state across local CLI runs, workers, or scripts with an atomic file store (`fileCooldownStore()`), with zero background proxy or server process.
 - **Caller-owned validation** — `completeObject` accepts any JSON Schema + validator function (Zod, Valibot, ArkType, Ajv, or plain TypeScript) with zero schema-library lock-in.
 - **Small dependency footprint** — `openai` is the sole runtime dependency. Pure ESM, strict TypeScript.
@@ -228,6 +228,8 @@ await router.complete({
 });
 ```
 
+Passing `fallback: false` with no explicit `provider` or `model` override pins the request to the first provider on the ladder (using its `defaultModel`), with no fallback to later providers.
+
 When `model` is passed without `provider` or a `"provider/"` prefix, Kerf searches only providers in the configured fallback ladder (not unregistered or off-ladder providers) and resolves the owning provider from their `defaultModel`, `models`, and `allow` rules — throwing `KerfError("route_unresolved")` if zero or multiple ladder providers match.
 
 ### Allowlists
@@ -257,12 +259,15 @@ openai({
 
 **No-splicing guarantee:** Kerf may fall back before a route emits any event, but once the first `StreamEvent` has been yielded to the caller, Kerf will never splice a second provider's stream onto it. Any mid-stream error terminates the stream directly.
 
+**Stream deadline:** `timeoutMs` (30s / `30_000` ms by default) bounds the **entire** stream duration from request start through `finish`. For long streamed generations, configure a higher per-router or per-request `timeoutMs` (e.g. `timeoutMs: 120_000`) and pair it with an explicit `AbortSignal` (`signal`) when caller-controlled cancellation is needed.
+
 ```ts
 const controller = new AbortController();
 
 for await (const event of router.stream({
   messages: [{ role: "user", content: "Explain event loop phases." }],
   reasoning: "strip",
+  timeoutMs: 120_000,
   signal: controller.signal,
 })) {
   switch (event.type) {
@@ -286,7 +291,7 @@ for await (const event of router.stream({
 
 ## Structured Output (`completeObject`)
 
-`completeObject` walks a capability ladder — `"json_schema"` → `"json_object"` → `"prompt"` (customizable via `modes`) — and memoizes per `(provider, model)` which modes returned `unsupported_capability` so subsequent calls skip straight to a working mode. Validation is entirely caller-owned via `schema.validate(value)`.
+`completeObject` walks a structured mode order — `"json_schema"` → `"json_object"` → `"prompt"` (customizable via `modes`) — and memoizes per `(provider, model)` which modes returned `unsupported_capability` so subsequent calls skip straight to a working mode. Validation is entirely caller-owned via `schema.validate(value)`.
 
 ```ts
 import { z } from "zod";
@@ -442,7 +447,7 @@ All router failures normalize to `KerfError` (or its subclasses):
 
 - `KerfError` — carries `code` (`ErrorCode`), optional `route`, `status`, `retryAfterMs`, and a sanitized `toJSON()` that strips credentials/paths from URL-shaped route identifiers.
 - `ModelNotAllowedError` — thrown before network calls when a model fails a provider's `allow` rules (`code: "model_not_allowed"`).
-- `RoutesExhaustedError` — thrown when all candidate routes fail or are skipped (`code: "routes_exhausted"`), exposing a frozen, sanitized `attempts: readonly AttemptFailure[]`.
+- `RoutesExhaustedError` — thrown when all routes fail or are skipped (`code: "routes_exhausted"`), exposing a frozen, sanitized `attempts: readonly AttemptFailure[]`.
 
 Attach `RouterHooks` to observe routing without affecting execution (hook errors are caught and isolated):
 
