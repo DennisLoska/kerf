@@ -178,6 +178,7 @@ function inspectBody(
   // Every terminal path releases the upstream lock once no read is pending.
   const reader = body.getReader();
   let finished = false;
+  let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
   let onAbort: (() => void) | undefined;
   const detach = (): void => {
     if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
@@ -190,16 +191,21 @@ function inspectBody(
       // Already released, or a runtime that refuses while a read is pending.
     }
   };
+  const cancelUpstream = (reason: unknown): Promise<void> => {
+    const reading = pendingRead;
+    const cancellation = reader.cancel(reason);
+    // Cancellation closes the stream and settles its pending read separately
+    // from the source's asynchronous cleanup, which may never resolve.
+    if (reading === undefined) release();
+    else void reading.then(release, release);
+    return cancellation;
+  };
   const fail = (controller: ReadableStreamDefaultController<Uint8Array>, reason: unknown): void => {
     if (finished) return;
     finished = true;
     detach();
     controller.error(reason);
-    // Cancelling settles any pending upstream read before the lock is released.
-    reader
-      .cancel(reason)
-      .catch(() => undefined)
-      .then(release, release);
+    void cancelUpstream(reason).catch(() => undefined);
   };
   const piped = new ReadableStream<Uint8Array>(
     {
@@ -216,10 +222,13 @@ function inspectBody(
       async pull(controller) {
         let result: ReadableStreamReadResult<Uint8Array>;
         try {
-          result = await reader.read();
+          pendingRead = reader.read();
+          result = await pendingRead;
         } catch (error) {
           fail(controller, error);
           return;
+        } finally {
+          pendingRead = undefined;
         }
         if (finished) return;
         try {
@@ -240,14 +249,10 @@ function inspectBody(
           fail(controller, error);
         }
       },
-      async cancel(reason) {
+      cancel(reason) {
         finished = true;
         detach();
-        try {
-          await reader.cancel(reason);
-        } finally {
-          release();
-        }
+        return cancelUpstream(reason);
       },
     },
     { highWaterMark: 0 },

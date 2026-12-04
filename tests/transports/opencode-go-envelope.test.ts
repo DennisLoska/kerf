@@ -8,7 +8,7 @@ import {
 const URL = "https://opencode.ai/zen/go/v1/chat/completions";
 const ENVELOPE = JSON.stringify({ type: "MissingSessionID", error: { message: "detail" } });
 
-function controlledBody() {
+function controlledBody(cancelResult?: Promise<void>) {
   const encoder = new TextEncoder();
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   const state = { cancelled: false, reason: undefined as unknown };
@@ -19,6 +19,7 @@ function controlledBody() {
     cancel(reason) {
       state.cancelled = true;
       state.reason = reason;
+      return cancelResult;
     },
   });
   return {
@@ -168,6 +169,37 @@ describe("OpenCode Go envelope inspection wrapper", () => {
     await settle();
     expect(upstream.state).toEqual({ cancelled: true, reason });
     expect(upstream.body.locked).toBe(false);
+  });
+
+  it.each(["abort", "cancel"] as const)("releases the upstream lock on %s while cancellation cleanup is still pending", async (mode) => {
+    let finishCancel!: () => void;
+    const cleanup = new Promise<void>((resolve) => { finishCancel = resolve; });
+    const upstream = controlledBody(cleanup);
+    const abort = new AbortController();
+    const fetch = withOpenCodeGoEnvelopeInspection(() => Promise.resolve(new Response(upstream.body, { status: 400 })));
+    const response = await fetch(URL, { method: "POST", body: "{}", signal: abort.signal });
+    const reader = response.body!.getReader();
+    upstream.push("partial");
+    await within(reader.read(), 200);
+    const pending = reader.read();
+    await settle();
+    const reason = new Error("consumer gone");
+    let cancel: Promise<void> | undefined;
+    try {
+      if (mode === "abort") {
+        abort.abort(reason);
+        await expect(within(pending, 200)).rejects.toBe(reason);
+      } else {
+        cancel = reader.cancel(reason);
+        expect((await within(pending, 200)).done).toBe(true);
+      }
+      await settle();
+      expect(upstream.state).toEqual({ cancelled: true, reason });
+      expect(upstream.body.locked).toBe(false);
+    } finally {
+      finishCancel();
+      await cancel;
+    }
   });
 
   it("releases the upstream reader lock after an upstream error during a pending read", async () => {
