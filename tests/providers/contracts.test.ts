@@ -582,6 +582,80 @@ describe("OpenCode Go MissingSessionID outer envelope beside nested error detail
     expect(backup.streamRequests).toHaveLength(0);
   });
 
+  it("inspects Chat SSE by the serialized stream request, whatever the response content-type says", async () => {
+    for (const headers of [{}, { "content-type": "application/json" }, { "content-type": "text/plain" }] as Record<string, string>[]) {
+      const fetch: typeof globalThis.fetch = () => {
+        const encoder = new TextEncoder();
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(sseData(envelopes[0][1])));
+            controller.close();
+          },
+        });
+        return Promise.resolve(new Response(body, { status: 200, headers }));
+      };
+      const events: unknown[] = [];
+      const error = await failure(() => collect(goRouter(CHAT_MODEL, fetch, events).stream(REQUEST)));
+      expect(error).toMatchObject({ code: "configuration" });
+      expectRedacted(error, events);
+    }
+  });
+
+  // An upstream that sends `first`, then never closes nor watches the request
+  // signal: only a cancel propagated through the wrapper can reach its reader.
+  function openEndedFetch(status: number, first: string) {
+    const upstream = { cancelled: false, reason: undefined as unknown };
+    const fetch: typeof globalThis.fetch = () => {
+      let sent = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent) return new Promise<void>(() => undefined);
+          sent = true;
+          controller.enqueue(new TextEncoder().encode(first));
+          return undefined;
+        },
+        cancel(reason) {
+          upstream.cancelled = true;
+          upstream.reason = reason;
+        },
+      }, { highWaterMark: 0 });
+      return Promise.resolve(new Response(body, { status, headers: { "content-type": status === 200 ? "text/event-stream" : "application/json" } }));
+    };
+    return { fetch, upstream };
+  }
+
+  async function settle(upstream: { cancelled: boolean }): Promise<void> {
+    for (let attempt = 0; attempt < 50 && !upstream.cancelled; attempt += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    }
+  }
+
+  it("cancels an open-ended Chat SSE upstream and times out promptly through the wrapper", async () => {
+    const chunk = sseData({ id: "c", object: "chat.completion.chunk", created: 1, model: CHAT_MODEL, choices: [{ index: 0, delta: { role: "assistant", content: "partial" }, finish_reason: null }] });
+    const { fetch, upstream } = openEndedFetch(200, chunk);
+    const started = performance.now();
+    const error = await failure(() => collect(goRouter(CHAT_MODEL, fetch).stream({ ...REQUEST, timeoutMs: 40 })));
+    expect(error).toMatchObject({ code: "timeout" });
+    expect(performance.now() - started).toBeLessThan(1_000);
+    await settle(upstream);
+    expect(upstream.cancelled).toBe(true);
+  });
+
+  it("cancels an open-ended HTTP 400 upstream and times out promptly through the wrapper", async () => {
+    for (const run of [
+      (router: ReturnType<typeof goRouter>) => router.complete({ ...REQUEST, timeoutMs: 40 }),
+      (router: ReturnType<typeof goRouter>) => collect(router.stream({ ...REQUEST, timeoutMs: 40 })),
+    ]) {
+      const { fetch, upstream } = openEndedFetch(400, "{\"type\":\"MissingSessionID\",\"error\":{\"message\":\"");
+      const started = performance.now();
+      const error = await failure(() => run(goRouter(CHAT_MODEL, fetch)));
+      expect(error).toMatchObject({ code: "timeout" });
+      expect(performance.now() - started).toBeLessThan(1_000);
+      await settle(upstream);
+      expect(upstream.cancelled).toBe(true);
+    }
+  });
+
   it("does not apply outer-envelope classification to other kinds with Go-like ids or URLs", async () => {
     const { openai, openaiCompatible } = await import("../../src/index.js");
     for (const provider of [
