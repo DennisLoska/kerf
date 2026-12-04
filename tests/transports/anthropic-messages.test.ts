@@ -951,6 +951,43 @@ describe("AnthropicMessagesTransport.stream", () => {
     expect(recording.requests).toHaveLength(1);
   });
 
+  it("cancels the response body stream when the caller breaks on the start event", async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start() {
+        // Keep the stream open until cancelled by consumer cleanup.
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const transport = new AnthropicMessagesTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: () =>
+        Promise.resolve(
+          new Response(body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+        ),
+    });
+
+    const seen: StreamEvent[] = [];
+    for await (const event of transport.stream(
+      requestFor({ messages: [{ role: "user", content: "hi" }] }),
+    )) {
+      seen.push(event);
+      if (event.type === "start") {
+        break;
+      }
+    }
+
+    expect(seen).toEqual([{ type: "start", route }]);
+    expect(cancelled).toBe(true);
+  });
+
   it("classifies confirmed network errors as provider_unavailable and unknown errors as internal", async () => {
     const networkSetup = setup([{ networkError: "fetch failed" }]);
     const networkError = await networkSetup.transport

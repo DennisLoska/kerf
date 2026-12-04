@@ -883,6 +883,7 @@ export class AnthropicMessagesTransport implements Transport {
       throw new KerfError("invalid_output", { route });
     }
 
+    const responseBody = response.body;
     const routeCopy: Route = { provider: route.provider, model: route.model };
     const reasoningFilter = createReasoningFilter(request.reasoning ?? "preserve");
     const toolAssembler = createToolCallAssembler();
@@ -892,11 +893,13 @@ export class AnthropicMessagesTransport implements Transport {
 
     let finishReason: FinishReason = "unknown";
     let sawMessageStop = false;
+    let sseEntered = false;
 
     try {
       yield { type: "start", route: routeCopy };
 
-      for await (const sseEvent of parseSse(response.body, signal)) {
+      sseEntered = true;
+      for await (const sseEvent of parseSse(responseBody, signal)) {
         if (signal.aborted) {
           throw new KerfError("aborted", { route: routeCopy });
         }
@@ -1101,6 +1104,10 @@ export class AnthropicMessagesTransport implements Transport {
       };
     } catch (error) {
       throw mapTransportError(error, routeCopy, signal);
+    } finally {
+      if (!sseEntered && !responseBody.locked) {
+        await responseBody.cancel().catch(() => undefined);
+      }
     }
   }
 
