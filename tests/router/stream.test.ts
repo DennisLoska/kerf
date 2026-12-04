@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   createRouter,
@@ -255,5 +255,92 @@ describe("router.stream", () => {
     expect(error).toBeInstanceOf(RoutesExhaustedError);
     expect((error as RoutesExhaustedError).code).toBe("routes_exhausted");
     expect(secondary.streamRequests).toHaveLength(0);
+  });
+
+  it("throws KerfError('aborted') on in-flight caller abort during streaming", async () => {
+    vi.useFakeTimers();
+    try {
+      const caller = new AbortController();
+      let capturedSignal: AbortSignal | undefined;
+      const primary: Transport = {
+        async complete() {
+          throw new Error("unexpected complete");
+        },
+        async *stream(request) {
+          capturedSignal = request.signal;
+          yield { type: "start", route: request.route };
+          yield { type: "text-delta", text: "partial" };
+          await new Promise<void>(() => {});
+        },
+      };
+      const secondary = fakeTransport({
+        streamScripts: [[{ type: "start" }, { type: "finish" }]],
+      });
+      const router = createRouter({
+        providers: [providerFor("primary", primary), providerFor("secondary", secondary)],
+        timeoutMs: 5_000,
+      });
+
+      const iterator = router.stream({ ...REQUEST, signal: caller.signal })[Symbol.asyncIterator]();
+      expect((await iterator.next()).value).toMatchObject({ type: "start" });
+      expect((await iterator.next()).value).toMatchObject({ type: "text-delta", text: "partial" });
+
+      const pendingNext = iterator.next();
+      const rejection = expect(pendingNext).rejects.toMatchObject({
+        code: "aborted",
+        route: { provider: "primary", model: "primary-default" },
+      });
+
+      caller.abort();
+      await rejection;
+
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(secondary.streamRequests).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("throws KerfError('timeout') when the global deadline expires during streaming", async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      const primary: Transport = {
+        async complete() {
+          throw new Error("unexpected complete");
+        },
+        async *stream(request) {
+          capturedSignal = request.signal;
+          yield { type: "start", route: request.route };
+          await new Promise<void>(() => {});
+        },
+      };
+      const secondary = fakeTransport({
+        streamScripts: [[{ type: "start" }, { type: "finish" }]],
+      });
+      const router = createRouter({
+        providers: [providerFor("primary", primary), providerFor("secondary", secondary)],
+        timeoutMs: 30,
+      });
+
+      const iterator = router.stream(REQUEST)[Symbol.asyncIterator]();
+      expect((await iterator.next()).value).toMatchObject({ type: "start" });
+
+      const pendingNext = iterator.next();
+      const rejection = expect(pendingNext).rejects.toMatchObject({
+        code: "timeout",
+        route: { provider: "primary", model: "primary-default" },
+      });
+
+      await vi.advanceTimersByTimeAsync(30);
+      await rejection;
+
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(secondary.streamRequests).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

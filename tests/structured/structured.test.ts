@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { createRouter, custom, KerfError } from "../../src/index.js";
-import type { StructuredSchema, Transport } from "../../src/types.js";
+import { createRouter, custom, KerfError, memoryCooldownStore } from "../../src/index.js";
+import type { CooldownStore, RouterEvent, StructuredSchema, Transport } from "../../src/types.js";
 import { fakeTransport } from "../helpers/fake-transport.js";
 
 const REQUEST = { messages: [{ role: "user" as const, content: "Return a city." }] };
@@ -299,5 +299,179 @@ describe("router.completeObject", () => {
     expect(result.completion.route.provider).toBe("secondary");
     expect(primary.completionRequests).toHaveLength(1);
     expect(secondary.completionRequests).toHaveLength(1);
+  });
+
+  it("times out when an async validator exceeds the request-wide deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const primary = fakeTransport({ completions: [{ text: '{"answer":12}' }] });
+      const secondary = fakeTransport({ completions: [{ text: '{"answer":99}' }] });
+      const router = createRouter({
+        providers: [providerFor("primary", primary), providerFor("secondary", secondary)],
+        timeoutMs: 30,
+      });
+      let validatorStarted = false;
+      const schema = answerSchema(() => {
+        validatorStarted = true;
+        return new Promise<Answer>(() => {});
+      });
+
+      const pending = router.completeObject({ ...REQUEST, schema });
+      const rejection = expect(pending).rejects.toMatchObject({
+        code: "timeout",
+        route: { provider: "primary", model: "primary-default" },
+      });
+
+      await vi.advanceTimersByTimeAsync(30);
+      await rejection;
+
+      expect(validatorStarted).toBe(true);
+      expect(primary.completionRequests).toHaveLength(1);
+      expect(secondary.completionRequests).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("aborts when the caller signal fires during async validation", async () => {
+    vi.useFakeTimers();
+    try {
+      const caller = new AbortController();
+      const primary = fakeTransport({ completions: [{ text: '{"answer":13}' }] });
+      const secondary = fakeTransport({ completions: [{ text: '{"answer":99}' }] });
+      const router = createRouter({
+        providers: [providerFor("primary", primary), providerFor("secondary", secondary)],
+        timeoutMs: 5_000,
+      });
+      let startedResolve!: () => void;
+      const validatorStarted = new Promise<void>((resolve) => {
+        startedResolve = resolve;
+      });
+      const schema = answerSchema(() => {
+        startedResolve();
+        return new Promise<Answer>(() => {});
+      });
+
+      const pending = router.completeObject({ ...REQUEST, schema, signal: caller.signal });
+      const rejection = expect(pending).rejects.toMatchObject({
+        code: "aborted",
+        route: { provider: "primary", model: "primary-default" },
+      });
+
+      await validatorStarted;
+      caller.abort();
+      await rejection;
+
+      expect(primary.completionRequests).toHaveLength(1);
+      expect(secondary.completionRequests).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rechecks external cooldowns before capability downgrade attempts and fails over", async () => {
+    const cooldowns = memoryCooldownStore();
+    const primaryCalls: string[] = [];
+    const primary: Transport = {
+      async complete(request) {
+        primaryCalls.push(request.request.responseFormat?.type ?? "prompt");
+        await cooldowns.set({
+          key: "primary",
+          provider: "primary",
+          until: Date.now() + 60_000,
+          reason: "rate_limited",
+        });
+        throw new KerfError("unsupported_capability");
+      },
+      stream() {
+        throw new Error("unexpected stream");
+      },
+    };
+    const secondary = fakeTransport({ completions: [{ text: '{"answer":21}' }] });
+    const events: RouterEvent[] = [];
+    const router = createRouter({
+      providers: [providerFor("primary", primary), providerFor("secondary", secondary)],
+      cooldowns,
+      hooks: {
+        onEvent(event) {
+          events.push(event);
+        },
+      },
+    });
+
+    const result = await router.completeObject({ ...REQUEST, schema: answerSchema() });
+
+    expect(result.value).toEqual({ answer: 21 });
+    expect(result.completion.route.provider).toBe("secondary");
+    expect(primaryCalls).toEqual(["json_schema"]);
+    expect(secondary.completionRequests).toHaveLength(1);
+    expect(events.some((e) => e.type === "route-skipped" && e.reason === "cooldown")).toBe(true);
+    expect(
+      events.some((e) => e.type === "fallback" && e.event.from.provider === "primary" && e.event.to.provider === "secondary" && e.event.reason === "cooldown"),
+    ).toBe(true);
+  });
+
+  it("rechecks process-local cooldowns set by a concurrent request before downgrade attempts", async () => {
+    const failingExternal: CooldownStore = {
+      async get() {
+        throw new Error("external get failed");
+      },
+      async set() {
+        throw new Error("external set failed");
+      },
+      async list() {
+        throw new Error("external list failed");
+      },
+    };
+    let primaryCallCount = 0;
+    let releaseFirstAttempt!: () => void;
+    const firstAttemptEntered = new Promise<void>((resolve) => {
+      releaseFirstAttempt = resolve;
+    });
+    let allowFirstAttemptThrow!: () => void;
+    const firstAttemptContinue = new Promise<void>((resolve) => {
+      allowFirstAttemptThrow = resolve;
+    });
+    const primary: Transport = {
+      async complete(request) {
+        primaryCallCount += 1;
+        if (request.request.responseFormat?.type === "json_schema") {
+          releaseFirstAttempt();
+          await firstAttemptContinue;
+          throw new KerfError("unsupported_capability");
+        }
+        if (request.request.responseFormat === undefined) {
+          throw new KerfError("rate_limited");
+        }
+        throw new Error(`unexpected primary structured downgrade attempt: ${request.request.responseFormat.type}`);
+      },
+      stream() {
+        throw new Error("unexpected stream");
+      },
+    };
+    const secondary = fakeTransport({
+      completions: [{ text: "concurrent-fallback" }, { text: '{"answer":22}' }],
+    });
+    const router = createRouter({
+      providers: [providerFor("primary", primary), providerFor("secondary", secondary)],
+      cooldowns: failingExternal,
+    });
+
+    const structuredPromise = router.completeObject({ ...REQUEST, schema: answerSchema() });
+    await firstAttemptEntered;
+
+    // Concurrent request hits primary, fails with rate_limited, and records a process-local cooldown.
+    const concurrentResult = await router.complete(REQUEST);
+    expect(concurrentResult.text).toBe("concurrent-fallback");
+
+    allowFirstAttemptThrow();
+    const structuredResult = await structuredPromise;
+
+    expect(structuredResult.value).toEqual({ answer: 22 });
+    expect(structuredResult.completion.route.provider).toBe("secondary");
+    expect(primaryCallCount).toBe(2);
+    expect(secondary.completionRequests).toHaveLength(2);
   });
 });

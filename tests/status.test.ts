@@ -151,4 +151,73 @@ describe("router.status", () => {
     expect((error as KerfError).code).toBe("aborted");
     expect(alpha.probeRequests).toHaveLength(0);
   });
+
+  it("aborts an in-flight probe when the caller signal fires", async () => {
+    vi.useFakeTimers();
+    try {
+      const caller = new AbortController();
+      let capturedSignal: AbortSignal | undefined;
+      let startedResolve!: () => void;
+      const started = new Promise<void>((resolve) => {
+        startedResolve = resolve;
+      });
+      const alpha: Transport = {
+        async complete() {
+          throw new Error("unexpected complete");
+        },
+        stream() {
+          throw new Error("unexpected stream");
+        },
+        async probe({ signal }) {
+          capturedSignal = signal;
+          startedResolve();
+          return new Promise(() => {});
+        },
+      };
+      const router = createRouter({ providers: [providerFor("alpha", alpha)] });
+
+      const pending = router.status({ probe: true, signal: caller.signal, timeoutMs: 5_000 });
+      const rejection = expect(pending).rejects.toMatchObject({ code: "aborted" });
+
+      await started;
+      caller.abort();
+      await rejection;
+
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("times out an in-flight probe when timeoutMs expires", async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      const alpha: Transport = {
+        async complete() {
+          throw new Error("unexpected complete");
+        },
+        stream() {
+          throw new Error("unexpected stream");
+        },
+        async probe({ signal }) {
+          capturedSignal = signal;
+          return new Promise(() => {});
+        },
+      };
+      const router = createRouter({ providers: [providerFor("alpha", alpha)] });
+
+      const pending = router.status({ probe: true, timeoutMs: 30 });
+      const rejection = expect(pending).rejects.toMatchObject({ code: "timeout" });
+
+      await vi.advanceTimersByTimeAsync(30);
+      await rejection;
+
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

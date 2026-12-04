@@ -19,6 +19,8 @@ import { selectRoutes } from "./selection.js";
 type SkipReason = "unconfigured" | "cooldown";
 type TransitionReason = ErrorCode | SkipReason;
 
+class CooldownSkip {}
+
 function safeRoute(route: Route): Route {
   return new KerfError("internal", { route }).route!;
 }
@@ -106,6 +108,8 @@ class RequestRun {
     this.deadline = requestDeadline(options.timeoutMs ?? config.timeoutMs, options.signal);
   }
 
+  get signal(): AbortSignal { return this.deadline.signal; }
+
   dispose(): void { this.deadline.dispose(); }
 
   private check(route?: Route): void { checkDeadline(this.deadline, this.options.signal, route); }
@@ -176,8 +180,8 @@ class RequestRun {
     return normalized;
   }
 
-  canFallback(error: unknown): boolean {
-    this.check();
+  canFallback(error: unknown, route?: Route): boolean {
+    this.check(route);
     if (!(error instanceof KerfError) || error.code === "aborted" || error.code === "model_not_allowed" ||
       error.code === "routes_exhausted" || error.code === "invalid_output" ||
       !this.config.policy.fallbackOn.includes(error.code)) return false;
@@ -204,6 +208,15 @@ class RequestRun {
     }
     this.check(candidate.route);
     return !await this.bounded(() => this.cooldowns.get(candidate.key));
+  }
+
+  async recheckCooldown(candidate: Candidate): Promise<void> {
+    this.check(candidate.route);
+    if (this.count >= this.config.policy.maxAttempts) throw new RoutesExhaustedError(this.attempts);
+    if (await this.bounded(() => this.cooldowns.get(candidate.key))) {
+      this.skip(candidate.route, "cooldown");
+      throw new CooldownSkip();
+    }
   }
 
   start(candidate: Candidate): Deadline {
@@ -301,8 +314,9 @@ export function createRouter(input: RouterConfig): Router {
       for await (const candidate of run.candidates()) {
         try { return await operation(run, candidate); }
         catch (error) {
+          if (error instanceof CooldownSkip) continue;
           if (structured && error instanceof KerfError && error.code === "invalid_request") throw error;
-          if (!run.canFallback(error)) throw error;
+          if (!run.canFallback(error, candidate.route)) throw error;
         }
       }
       throw new KerfError("internal");
@@ -325,14 +339,20 @@ export function createRouter(input: RouterConfig): Router {
             }
             return;
           } catch (error) {
-            if (committed || !run.canFallback(error)) throw error;
+            if (committed || !run.canFallback(error, candidate.route)) throw error;
           }
         }
       } finally { run.dispose(); }
     },
     completeObject(request) {
-      return completeStructured(request, operation => execute(request, (run, candidate) =>
-        operation(candidate.route, prepared => run.complete(candidate, prepared)), true), memo);
+      return completeStructured(request, operation => execute(request, (run, candidate) => {
+        let attempted = false;
+        return operation(candidate.route, async prepared => {
+          if (attempted) await run.recheckCooldown(candidate);
+          attempted = true;
+          return run.complete(candidate, prepared);
+        }, run.signal);
+      }, true), memo);
     },
     listModels(options) { return buildCatalog(providers, { timeoutMs: config.timeoutMs, ...options }); },
     status(options) { return buildStatus(providers, cooldowns, { timeoutMs: config.timeoutMs, ...options }); },
