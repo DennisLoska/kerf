@@ -129,7 +129,7 @@ function toTextParts(parts: readonly ContentPart[], route: Route): ChatCompletio
   return textParts;
 }
 
-function toUserContentPart(part: ContentPart): ChatCompletionContentPart {
+function toUserContentPart(part: ContentPart, route: Route): ChatCompletionContentPart {
   switch (part.type) {
     case "text":
       return { type: "text", text: part.text };
@@ -146,14 +146,13 @@ function toUserContentPart(part: ContentPart): ChatCompletionContentPart {
     }
 
     case "file": {
-      const fileData =
-        part.source.type === "base64"
-          ? `data:${part.mediaType};base64,${part.source.data}`
-          : part.source.url;
+      if (part.source.type === "url") {
+        throw new KerfError("unsupported_capability", { route });
+      }
       return {
         type: "file",
         file: {
-          file_data: fileData,
+          file_data: `data:${part.mediaType};base64,${part.source.data}`,
           ...(part.filename !== undefined ? { filename: part.filename } : {}),
         },
       };
@@ -180,7 +179,7 @@ function toWireMessage(message: Message, route: Route): ChatCompletionMessagePar
         content:
           typeof message.content === "string"
             ? message.content
-            : message.content.map(toUserContentPart),
+            : message.content.map((part) => toUserContentPart(part, route)),
       };
       return param;
     }

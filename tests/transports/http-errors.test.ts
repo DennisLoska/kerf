@@ -141,4 +141,58 @@ describe("classifyHttpFailure", () => {
       expect(error.code).not.toBe("unsupported_capability");
     },
   );
+
+  const unrelatedParameterUnsupportedCases: readonly {
+    status: number;
+    parameter: string;
+    providerCode: string;
+  }[] = [
+    { status: 400, parameter: "seed", providerCode: "unsupported_parameter" },
+    { status: 400, parameter: "logprobs", providerCode: "unsupported_parameter" },
+    { status: 400, parameter: "max_tokens", providerCode: "unsupported_value" },
+    { status: 422, parameter: "seed", providerCode: "unsupported_parameter" },
+    { status: 422, parameter: "temperature", providerCode: "unsupported_value" },
+    { status: 400, parameter: "messages", providerCode: "unknown_parameter" },
+    { status: 400, parameter: "logprobs", providerCode: "unsupported_feature" },
+    { status: 422, parameter: "max_tokens", providerCode: "feature_not_supported" },
+  ];
+
+  it.each(unrelatedParameterUnsupportedCases)(
+    "classifies unsupported codes on unrelated parameters as invalid_request %j",
+    (input) => {
+      const error = classifyHttpFailure({ route, ...input });
+
+      expect(error.code).toBe("invalid_request");
+      expect(error.code).not.toBe("unsupported_capability");
+    },
+  );
+
+  const capabilityParamUnsupportedCases: readonly {
+    status: number;
+    parameter: string;
+    providerCode: string;
+  }[] = [
+    { status: 400, parameter: "prompt_cache_key", providerCode: "unsupported_parameter" },
+    { status: 400, parameter: "response_format", providerCode: "unsupported_value" },
+    { status: 422, parameter: "prompt_cache_key", providerCode: "unknown_parameter" },
+    { status: 422, parameter: "response_format", providerCode: "unsupported_feature" },
+  ];
+
+  it.each(capabilityParamUnsupportedCases)(
+    "classifies unsupported codes on capability parameters as unsupported_capability %j",
+    (input) => {
+      expect(classifyHttpFailure({ route, ...input }).code).toBe("unsupported_capability");
+    },
+  );
+
+  it("preserves policy classification on 400 even when an unrelated parameter is present", () => {
+    expect(
+      classifyHttpFailure({
+        route,
+        status: 400,
+        parameter: "messages",
+        providerCode: "content_policy_violation",
+      }).code,
+    ).toBe("policy");
+  });
 });

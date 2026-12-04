@@ -91,6 +91,10 @@ export function classifyHttpFailure(input: ClassifyHttpFailureInput): KerfError 
       return new KerfError("policy", errorOptions(route, status));
     }
 
+    if (parameter !== undefined && !UNSUPPORTED_CAPABILITY_PARAMETERS.has(parameter)) {
+      return new KerfError("invalid_request", errorOptions(route, status));
+    }
+
     if (providerCode !== undefined) {
       if (UNSUPPORTED_CAPABILITY_CODES.has(providerCode)) {
         return new KerfError("unsupported_capability", errorOptions(route, status));

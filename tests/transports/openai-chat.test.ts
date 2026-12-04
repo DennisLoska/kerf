@@ -400,19 +400,13 @@ describe("OpenAIChatTransport.complete", () => {
     ]);
   });
 
-  it("maps base64 and URL files to file content parts", async () => {
+  it("maps base64 files to file content parts", async () => {
     const content: readonly ContentPart[] = [
       {
         type: "file",
         source: { type: "base64", data: "JVBERi0=" },
         mediaType: "application/pdf",
         filename: "doc.pdf",
-      },
-      {
-        type: "file",
-        source: { type: "url", url: "https://files.invalid/doc.pdf" },
-        mediaType: "application/pdf",
-        filename: "remote.pdf",
       },
     ];
     const { transport, recording } = setup([completionResponse()]);
@@ -424,12 +418,43 @@ describe("OpenAIChatTransport.complete", () => {
     const messages = messagesOf(bodyOf(requestAt(recording.requests, 0)));
     const parts = messages[0]?.content as readonly Record<string, unknown>[];
 
-    expect(parts[0]).toEqual({
-      type: "file",
-      file: { filename: "doc.pdf", file_data: "data:application/pdf;base64,JVBERi0=" },
-    });
-    expect(parts[1]?.type).toBe("file");
-    expect(parts[1]?.file).toBeDefined();
+    expect(parts).toEqual([
+      {
+        type: "file",
+        file: { filename: "doc.pdf", file_data: "data:application/pdf;base64,JVBERi0=" },
+      },
+    ]);
+  });
+
+  it("rejects URL files with unsupported_capability before making any HTTP request", async () => {
+    const content: readonly ContentPart[] = [
+      {
+        type: "file",
+        source: { type: "url", url: "https://files.invalid/doc.pdf" },
+        mediaType: "application/pdf",
+        filename: "remote.pdf",
+      },
+    ];
+
+    const completeSetup = setup([]);
+    const completeError = await completeSetup.transport
+      .complete(requestFor({ messages: [{ role: "user", content }] }))
+      .catch((caught: unknown) => caught);
+
+    expect(completeError).toBeInstanceOf(KerfError);
+    expect((completeError as KerfError).code).toBe("unsupported_capability");
+    expect((completeError as KerfError).route).toEqual(route);
+    expect(completeSetup.recording.requests).toHaveLength(0);
+
+    const streamSetup = setup([]);
+    const streamError = await collect(
+      streamSetup.transport.stream(requestFor({ messages: [{ role: "user", content }] })),
+    ).catch((caught: unknown) => caught);
+
+    expect(streamError).toBeInstanceOf(KerfError);
+    expect((streamError as KerfError).code).toBe("unsupported_capability");
+    expect((streamError as KerfError).route).toEqual(route);
+    expect(streamSetup.recording.requests).toHaveLength(0);
   });
 
   it("maps a json_object response format", async () => {
