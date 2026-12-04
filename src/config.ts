@@ -72,11 +72,13 @@ export function matchesModel(model: string, allow?: readonly ModelMatcher[]): bo
     }
 
     if (matcher instanceof RegExp) {
-      const candidate =
-        matcher.global || matcher.sticky
-          ? new RegExp(matcher.source, matcher.flags.replace(/[gy]/g, ""))
-          : matcher;
-      if (candidate.test(model)) {
+      if (matcher.global || matcher.sticky) {
+        const copy = new RegExp(matcher.source, matcher.flags);
+        copy.lastIndex = 0;
+        if (copy.test(model)) {
+          return true;
+        }
+      } else if (matcher.test(model)) {
         return true;
       }
       continue;

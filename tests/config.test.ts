@@ -147,6 +147,25 @@ describe("matchesModel", () => {
     expect(frozenSticky.lastIndex).toBe(0);
   });
 
+  it("preserves sticky RegExp anchoring semantics without mutating lastIndex", () => {
+    const sticky = /gpt-/y;
+    const frozenSticky = Object.freeze(/gpt-/y);
+
+    expect(matchesModel("gpt-6-luna", [sticky])).toBe(true);
+    expect(matchesModel("gpt-6-luna", [sticky])).toBe(true);
+    expect(matchesModel("other-gpt-6-luna", [sticky])).toBe(false);
+    expect(matchesModel("other-gpt-6-luna", [sticky])).toBe(false);
+    expect(sticky.lastIndex).toBe(0);
+
+    expect(matchesModel("gpt-6-luna", [frozenSticky])).toBe(true);
+    expect(matchesModel("gpt-6-luna", [frozenSticky])).toBe(true);
+    expect(matchesModel("other-gpt-6-luna", [frozenSticky])).toBe(false);
+    expect(matchesModel("other-gpt-6-luna", [frozenSticky])).toBe(false);
+    expect(frozenSticky.lastIndex).toBe(0);
+
+    expect(matchesModel("other-gpt-6-luna", [frozenSticky, "other-gpt-6-luna"])).toBe(true);
+  });
+
   it("supports predicate matchers", () => {
     const predicate = (model: string): boolean => model.startsWith("custom-");
 
