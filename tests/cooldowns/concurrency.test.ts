@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,6 +39,20 @@ function runWorker(path: string, entry: Cooldown): Promise<void> {
         }
       },
     );
+  });
+}
+
+function getExitedPid(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, ["-e", ""], (error) => {
+      if (error) {
+        reject(error);
+      } else if (typeof child.pid === "number") {
+        resolve(child.pid);
+      } else {
+        reject(new Error("expected child pid"));
+      }
+    });
   });
 }
 
@@ -93,6 +107,34 @@ describe("file cooldown store across processes", () => {
       expect(snapshot.cooldowns).toHaveLength(1);
       expect(snapshot.cooldowns[0]!.key).toBe("shared-key");
       expect(snapshot.cooldowns[0]!.until).toBe(greatest);
+      await expect(readdir(directory)).resolves.toEqual(["cooldowns.json"]);
+    },
+    30_000,
+  );
+
+  it(
+    "reclaims a pre-existing dead-PID lock cleanly across six concurrent writers",
+    async () => {
+      const deadPid = await getExitedPid();
+      await writeFile(
+        `${storePath}.lock`,
+        JSON.stringify({ pid: deadPid, token: "dead-owner-token" }),
+        { mode: 0o600 },
+      );
+
+      const base = Date.now();
+      const entries = Array.from({ length: 6 }, (_unused, index) =>
+        cooldown(`reclaimed-key-${index}`, base + 60_000 + index * 1_000, "rate_limited"),
+      );
+
+      await Promise.all(entries.map((entry) => runWorker(storePath, entry)));
+
+      const snapshot = await readSnapshot(storePath);
+      expect(snapshot.version).toBe(1);
+      expect(snapshot.cooldowns).toHaveLength(6);
+      expect(new Set(snapshot.cooldowns.map((entry) => entry.key))).toEqual(
+        new Set(entries.map((entry) => entry.key)),
+      );
       await expect(readdir(directory)).resolves.toEqual(["cooldowns.json"]);
     },
     30_000,
