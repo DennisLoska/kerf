@@ -346,6 +346,54 @@ function classifyAnthropicSseError(
   }
 }
 
+function isRedirectResponse(response: Response): boolean {
+  return (
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  );
+}
+
+async function rejectIfRedirect(
+  response: Response,
+  route: Route | undefined,
+): Promise<void> {
+  if (!isRedirectResponse(response)) {
+    return;
+  }
+  await response.body?.cancel().catch(() => undefined);
+  throw new KerfError("invalid_request", {
+    ...(route !== undefined ? { route } : {}),
+    ...(response.status > 0 ? { status: response.status } : {}),
+  });
+}
+
+async function readJsonResponse(
+  response: Response,
+  route: Route | undefined,
+  signal: AbortSignal,
+): Promise<unknown> {
+  let rawText: string;
+  try {
+    rawText = await response.text();
+  } catch (error) {
+    if (
+      error instanceof KerfError ||
+      signal.aborted ||
+      isAbortLikeError(error) ||
+      isConfirmedNetworkError(error)
+    ) {
+      throw mapTransportError(error, route, signal);
+    }
+    throw new KerfError("invalid_output", route !== undefined ? { route } : undefined);
+  }
+
+  try {
+    return JSON.parse(rawText) as unknown;
+  } catch {
+    throw new KerfError("invalid_output", route !== undefined ? { route } : undefined);
+  }
+}
+
 async function classifyResponseFailure(
   response: Response,
   route: Route | undefined,
@@ -678,32 +726,39 @@ export class AnthropicMessagesTransport implements Transport {
 
   private buildHeaders(
     requestHeaders?: Readonly<Record<string, string>>,
-    options: { contentType?: string; accept?: string } = {},
+    options: { contentType?: string; accept?: string; route?: Route } = {},
   ): Headers {
-    const headers = new Headers();
+    try {
+      const headers = new Headers();
 
-    for (const [key, value] of Object.entries(this.defaultHeaders)) {
-      headers.set(key, value);
-    }
-
-    if (requestHeaders !== undefined) {
-      const sanitized = sanitizeHeaders(requestHeaders, REQUEST_BLOCKED_HEADERS);
-      for (const [key, value] of Object.entries(sanitized)) {
+      for (const [key, value] of Object.entries(this.defaultHeaders)) {
         headers.set(key, value);
       }
-    }
 
-    if (options.contentType !== undefined) {
-      headers.set("content-type", options.contentType);
-    }
-    if (options.accept !== undefined) {
-      headers.set("accept", options.accept);
-    }
+      if (requestHeaders !== undefined) {
+        const sanitized = sanitizeHeaders(requestHeaders, REQUEST_BLOCKED_HEADERS);
+        for (const [key, value] of Object.entries(sanitized)) {
+          headers.set(key, value);
+        }
+      }
 
-    headers.set("x-api-key", this.apiKey);
-    headers.set("anthropic-version", this.anthropicVersion);
+      if (options.contentType !== undefined) {
+        headers.set("content-type", options.contentType);
+      }
+      if (options.accept !== undefined) {
+        headers.set("accept", options.accept);
+      }
 
-    return headers;
+      headers.set("x-api-key", this.apiKey);
+      headers.set("anthropic-version", this.anthropicVersion);
+
+      return headers;
+    } catch {
+      throw new KerfError(
+        options.route !== undefined ? "invalid_request" : "configuration",
+        options.route !== undefined ? { route: options.route } : undefined,
+      );
+    }
   }
 
   private buildRequestBody(
@@ -820,6 +875,7 @@ export class AnthropicMessagesTransport implements Transport {
     const headers = this.buildHeaders(requestHeaders, {
       contentType: "application/json",
       accept: "application/json",
+      route,
     });
 
     let response: Response;
@@ -828,25 +884,20 @@ export class AnthropicMessagesTransport implements Transport {
         method: "POST",
         headers,
         body: JSON.stringify(body),
+        redirect: "manual",
         signal,
       });
     } catch (error) {
       throw mapTransportError(error, route, signal);
     }
 
+    await rejectIfRedirect(response, route);
+
     if (!response.ok) {
       throw await classifyResponseFailure(response, route, signal);
     }
 
-    let payload: unknown;
-    try {
-      payload = await response.json();
-    } catch (error) {
-      if (signal.aborted || isAbortLikeError(error)) {
-        throw new KerfError("aborted", { route });
-      }
-      throw new KerfError("invalid_output", { route });
-    }
+    const payload = await readJsonResponse(response, route, signal);
 
     return this.normalizeCompletion(payload, route, request.reasoning ?? "preserve");
   }
@@ -861,6 +912,7 @@ export class AnthropicMessagesTransport implements Transport {
     const headers = this.buildHeaders(requestHeaders, {
       contentType: "application/json",
       accept: "text/event-stream",
+      route,
     });
 
     let response: Response;
@@ -869,11 +921,14 @@ export class AnthropicMessagesTransport implements Transport {
         method: "POST",
         headers,
         body: JSON.stringify(body),
+        redirect: "manual",
         signal,
       });
     } catch (error) {
       throw mapTransportError(error, route, signal);
     }
+
+    await rejectIfRedirect(response, route);
 
     if (!response.ok) {
       throw await classifyResponseFailure(response, route, signal);
@@ -887,6 +942,7 @@ export class AnthropicMessagesTransport implements Transport {
     const routeCopy: Route = { provider: route.provider, model: route.model };
     const reasoningFilter = createReasoningFilter(request.reasoning ?? "preserve");
     const toolAssembler = createToolCallAssembler();
+    const activeBlocks = new Set<number>();
     const blockTypes = new Map<number, "text" | "thinking" | "tool_use">();
     const toolBlockStates = new Map<number, ToolBlockStreamState>();
     const rawUsage: RawAnthropicUsage = {};
@@ -946,6 +1002,8 @@ export class AnthropicMessagesTransport implements Transport {
           if (index === undefined || block === undefined) {
             continue;
           }
+
+          activeBlocks.add(index);
 
           if (block.type === "text") {
             blockTypes.set(index, "text");
@@ -1058,6 +1116,7 @@ export class AnthropicMessagesTransport implements Transport {
             }
           }
 
+          activeBlocks.delete(index);
           blockTypes.delete(index);
           toolBlockStates.delete(index);
           continue;
@@ -1073,6 +1132,9 @@ export class AnthropicMessagesTransport implements Transport {
         }
 
         if (eventType === "message_stop") {
+          if (activeBlocks.size > 0) {
+            throw new KerfError("invalid_output", { route: routeCopy });
+          }
           sawMessageStop = true;
           break;
         }
@@ -1123,25 +1185,20 @@ export class AnthropicMessagesTransport implements Transport {
       response = await this.fetchImpl(`${this.baseURL}/models`, {
         method: "GET",
         headers,
+        redirect: "manual",
         signal: options.signal,
       });
     } catch (error) {
       throw mapTransportError(error, undefined, options.signal);
     }
 
+    await rejectIfRedirect(response, undefined);
+
     if (!response.ok) {
       throw await classifyResponseFailure(response, undefined, options.signal);
     }
 
-    let payload: unknown;
-    try {
-      payload = await response.json();
-    } catch (error) {
-      if (options.signal.aborted || isAbortLikeError(error)) {
-        throw new KerfError("aborted");
-      }
-      throw new KerfError("invalid_output");
-    }
+    const payload = await readJsonResponse(response, undefined, options.signal);
 
     const items = isRecord(payload) && Array.isArray(payload.data) ? payload.data : [];
     const models: ModelDefinition[] = [];
@@ -1175,16 +1232,16 @@ export class AnthropicMessagesTransport implements Transport {
       return "unreachable";
     }
 
-    const headers = this.buildHeaders(undefined, { accept: "application/json" });
-
     try {
+      const headers = this.buildHeaders(undefined, { accept: "application/json" });
       const response = await this.fetchImpl(`${this.baseURL}/models`, {
         method: "GET",
         headers,
+        redirect: "manual",
         signal: options.signal,
       });
       await response.body?.cancel().catch(() => undefined);
-      return response.ok ? "ready" : "unreachable";
+      return response.ok && !isRedirectResponse(response) ? "ready" : "unreachable";
     } catch {
       return "unreachable";
     }

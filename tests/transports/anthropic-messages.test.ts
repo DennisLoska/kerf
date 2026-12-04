@@ -806,6 +806,142 @@ describe("AnthropicMessagesTransport.complete", () => {
     expect((error as KerfError).retryAfterMs).toBeLessThanOrEqual(5_000);
     expect(recording.requests).toHaveLength(1);
   });
+
+  it("sends redirect: manual on all requests and rejects 302 redirects cleanly", async () => {
+    const redirects: (RequestRedirect | undefined)[] = [];
+    const fetchImpl: typeof globalThis.fetch = (_input, init) => {
+      redirects.push(init?.redirect);
+      return Promise.resolve(
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://other-origin.invalid/v1/messages" },
+        }),
+      );
+    };
+
+    const transport = new AnthropicMessagesTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: fetchImpl,
+    });
+
+    const completeError = await transport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+    expect(completeError).toBeInstanceOf(KerfError);
+    expect((completeError as KerfError).code).toBe("invalid_request");
+    expect((completeError as KerfError).status).toBe(302);
+    expect((completeError as KerfError).route).toEqual(route);
+
+    const streamResult = await drain(
+      transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    );
+    expect(streamResult.collected).toEqual([]);
+    expect(streamResult.error).toBeInstanceOf(KerfError);
+    expect((streamResult.error as KerfError).code).toBe("invalid_request");
+    expect((streamResult.error as KerfError).status).toBe(302);
+    expect((streamResult.error as KerfError).route).toEqual(route);
+
+    const listError = await transport
+      .listModels({ signal: new AbortController().signal })
+      .catch((caught: unknown) => caught);
+    expect(listError).toBeInstanceOf(KerfError);
+    expect((listError as KerfError).code).toBe("invalid_request");
+    expect((listError as KerfError).status).toBe(302);
+    expect((listError as KerfError).route).toBeUndefined();
+
+    const probeResult = await transport.probe({ signal: new AbortController().signal });
+    expect(probeResult).toBe("unreachable");
+
+    expect(redirects).toEqual(["manual", "manual", "manual", "manual"]);
+  });
+
+  it("throws a sanitized KerfError without leaking credentials on invalid header values", async () => {
+    const secret = "sk-ant-super-secret-value";
+    const recording = createRecordingFetch([]);
+    const transport = new AnthropicMessagesTransport({
+      apiKey: `${secret}\r\nX-Injected: evil`,
+      baseURL: BASE_URL,
+      fetch: recording.fetch,
+    });
+
+    const assertNoLeak = (caught: unknown): void => {
+      expect(caught).toBeInstanceOf(KerfError);
+      const kerfError = caught as KerfError;
+      const serialized = [
+        kerfError.message,
+        String(kerfError),
+        JSON.stringify(kerfError),
+        kerfError.stack ?? "",
+      ].join("\n");
+      expect(serialized).not.toContain(secret);
+      expect(serialized).not.toContain("X-Injected");
+    };
+
+    const completeError = await transport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+    assertNoLeak(completeError);
+    expect((completeError as KerfError).code).toBe("invalid_request");
+    expect((completeError as KerfError).route).toEqual(route);
+
+    const streamResult = await drain(
+      transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    );
+    assertNoLeak(streamResult.error);
+    expect((streamResult.error as KerfError).code).toBe("invalid_request");
+    expect((streamResult.error as KerfError).route).toEqual(route);
+
+    const listError = await transport
+      .listModels({ signal: new AbortController().signal })
+      .catch((caught: unknown) => caught);
+    assertNoLeak(listError);
+    expect((listError as KerfError).code).toBe("configuration");
+    expect((listError as KerfError).route).toBeUndefined();
+
+    const probeResult = await transport.probe({ signal: new AbortController().signal });
+    expect(probeResult).toBe("unreachable");
+    expect(recording.requests).toHaveLength(0);
+  });
+
+  it("classifies a confirmed network error while reading response.text() as provider_unavailable", async () => {
+    const networkFailure = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+    const failingResponse = (): Response => {
+      const response = new Response("{}", {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+      response.text = () => Promise.reject(networkFailure);
+      return response;
+    };
+
+    const transport = new AnthropicMessagesTransport({
+      apiKey: API_KEY,
+      baseURL: BASE_URL,
+      fetch: () => Promise.resolve(failingResponse()),
+    });
+
+    const completeError = await transport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+    expect(completeError).toBeInstanceOf(KerfError);
+    expect((completeError as KerfError).code).toBe("provider_unavailable");
+    expect((completeError as KerfError).route).toEqual(route);
+
+    const listError = await transport
+      .listModels({ signal: new AbortController().signal })
+      .catch((caught: unknown) => caught);
+    expect(listError).toBeInstanceOf(KerfError);
+    expect((listError as KerfError).code).toBe("provider_unavailable");
+
+    const malformedSetup = setup([{ text: "{not valid json" }]);
+    const malformedError = await malformedSetup.transport
+      .complete(requestFor({ messages: [{ role: "user", content: "hi" }] }))
+      .catch((caught: unknown) => caught);
+    expect(malformedError).toBeInstanceOf(KerfError);
+    expect((malformedError as KerfError).code).toBe("invalid_output");
+    expect((malformedError as KerfError).route).toEqual(route);
+  });
 });
 
 describe("AnthropicMessagesTransport.stream", () => {
@@ -927,6 +1063,21 @@ describe("AnthropicMessagesTransport.stream", () => {
 
     expect(error).toBeInstanceOf(KerfError);
     expect((error as KerfError).code).toBe("invalid_output");
+    expect(collected.some((event) => event.type === "finish")).toBe(false);
+    expect(recording.requests).toHaveLength(1);
+  });
+
+  it("rejects message_stop when a started content block has not received content_block_stop", async () => {
+    const frames = textStreamFrames(["Hi"]).filter((frame) => frame.event !== "content_block_stop");
+    const { transport, recording } = setup([sseResponse(frames)]);
+
+    const { collected, error } = await drain(
+      transport.stream(requestFor({ messages: [{ role: "user", content: "hi" }] })),
+    );
+
+    expect(error).toBeInstanceOf(KerfError);
+    expect((error as KerfError).code).toBe("invalid_output");
+    expect((error as KerfError).route).toEqual(route);
     expect(collected.some((event) => event.type === "finish")).toBe(false);
     expect(recording.requests).toHaveLength(1);
   });
